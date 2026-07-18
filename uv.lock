@@ -397,6 +397,7 @@ name = "ncmcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "mcp", extra = ["cli"] },
     { name = "starlette" },
     { name = "uvicorn", extra = ["standard"] },
@@ -411,6 +412,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "mcp", extras = ["cli"], specifier = ">=1.28.1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },

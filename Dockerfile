@@ -23,8 +23,13 @@ COPY README.md ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
-# Run as a non-root user.
-RUN useradd --system --uid 10001 ncmcp
+# Run as a non-root user. /data is where the token store's SQLite file lives
+# (mounted as a named volume in compose) — own it now so a fresh volume
+# inherits the right permissions on its first mount.
+RUN useradd --system --uid 10001 ncmcp \
+    && mkdir -p /data \
+    && chown ncmcp:ncmcp /data
+VOLUME /data
 USER ncmcp
 
 EXPOSE 8000

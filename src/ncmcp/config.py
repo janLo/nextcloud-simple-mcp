@@ -1,13 +1,13 @@
-"""Runtime configuration, read from environment variables.
-
-Kept intentionally small for M1 (skeleton). Auth/Nextcloud settings are added in
-later milestones as the façade and clients need them.
-"""
+"""Runtime configuration, read from environment variables."""
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CLAUDE_REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
+NEXTCLOUD_CALLBACK_PATH = "/nextcloud/callback"
 
 
 @dataclass(frozen=True)
@@ -16,10 +16,45 @@ class Config:
     port: int
     log_level: str
 
+    # Public URL this server is reachable at (the issuer / resource server URL
+    # Claude discovers). Defaults to localhost for local dev/testing — real
+    # deployment sets this to the public https:// subdomain (M5). Nextcloud's
+    # oauth2 app itself requires HTTPS or localhost for the *upstream* leg too,
+    # but that's enforced by Nextcloud, not us.
+    public_base_url: str
+
+    nextcloud_base_url: str
+    nextcloud_client_id: str
+    nextcloud_client_secret: str
+
+    data_dir: Path
+
+    # Redirect URIs DCR is allowed to register for downstream (Claude) clients.
+    # Always includes Claude's fixed callback; extra ones (e.g. for local
+    # testing scripts) come from NCMCP_DEV_REDIRECT_URIS, comma-separated.
+    allowed_redirect_uris: frozenset[str] = field(default_factory=frozenset)
+
+    @property
+    def nextcloud_redirect_uri(self) -> str:
+        return self.public_base_url.rstrip("/") + NEXTCLOUD_CALLBACK_PATH
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "ncmcp.sqlite"
+
     @classmethod
     def from_env(cls) -> "Config":
+        dev_redirects = os.environ.get("NCMCP_DEV_REDIRECT_URIS", "")
+        allowed = {CLAUDE_REDIRECT_URI} | {u.strip() for u in dev_redirects.split(",") if u.strip()}
+
         return cls(
             host=os.environ.get("NCMCP_HOST", "0.0.0.0"),
             port=int(os.environ.get("NCMCP_PORT", "8000")),
             log_level=os.environ.get("NCMCP_LOG_LEVEL", "info"),
+            public_base_url=os.environ.get("NCMCP_PUBLIC_BASE_URL", "http://127.0.0.1:8000"),
+            nextcloud_base_url=os.environ.get("NEXTCLOUD_BASE_URL", "").rstrip("/"),
+            nextcloud_client_id=os.environ.get("NEXTCLOUD_OAUTH_CLIENT_ID", ""),
+            nextcloud_client_secret=os.environ.get("NEXTCLOUD_OAUTH_CLIENT_SECRET", ""),
+            data_dir=Path(os.environ.get("NCMCP_DATA_DIR", "./data")),
+            allowed_redirect_uris=frozenset(allowed),
         )

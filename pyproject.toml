@@ -5,6 +5,7 @@ description = "Self-hosted Nextcloud MCP server with a Nextcloud-backed OAuth fa
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.28.1",
     "mcp[cli]>=1.28.1",
     "starlette>=0.40",
     "uvicorn[standard]>=0.30",
