@@ -1,0 +1,28 @@
+services:
+  ncmcp:
+    build: .
+    image: ncmcp:latest
+    restart: unless-stopped
+    env_file:
+      # Optional until M3 — the health skeleton needs no configuration.
+      - path: .env
+        required: false
+    environment:
+      NCMCP_HOST: 0.0.0.0
+      NCMCP_PORT: 8000
+    ports:
+      # Bind to loopback only — reachable exclusively via the reverse proxy.
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # Persistent store for the token database (used from M3 onward).
+      - ncmcp-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=5).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  ncmcp-data:

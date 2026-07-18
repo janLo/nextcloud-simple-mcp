@@ -1,0 +1,18 @@
+# Keep the build context small and free of secrets.
+.git
+.gitignore
+.env
+.env.*
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+spikes
+tests
+data
+*.sqlite
+*.sqlite3
+.claude
