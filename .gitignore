@@ -1,0 +1,26 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Token store / runtime data
+*.sqlite
+*.sqlite3
+data/
+
+# Editor / OS
+.DS_Store
+*.swp
+
+# Claude Code local settings
+.claude/settings.local.json
