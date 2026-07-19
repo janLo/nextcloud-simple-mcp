@@ -1,12 +1,14 @@
 import time
 
 import pytest
+from cryptography.fernet import Fernet
 from mcp.server.auth.provider import AuthorizationParams, AuthorizeError, RegistrationError
 from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 
 from ncmcp.auth.provider import NextcloudAuthProvider
 from ncmcp.nextcloud.oauth import NextcloudOAuthError, NextcloudTokens
+from ncmcp.session.encryption import TokenCipher
 from ncmcp.session.store import Store
 
 CLAUDE_REDIRECT = "https://claude.ai/api/mcp/auth_callback"
@@ -45,7 +47,7 @@ def nc_client():
 
 @pytest.fixture
 def provider(tmp_path, nc_client):
-    store = Store(tmp_path / "test.sqlite")
+    store = Store(tmp_path / "test.sqlite", TokenCipher(Fernet.generate_key().decode()))
     return NextcloudAuthProvider(store, nc_client, allowed_redirect_uris={CLAUDE_REDIRECT})
 
 

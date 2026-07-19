@@ -1,13 +1,15 @@
 import time
 
 import pytest
+from cryptography.fernet import Fernet
 
+from ncmcp.session.encryption import DecryptionError, TokenCipher
 from ncmcp.session.store import Store
 
 
 @pytest.fixture
 def store(tmp_path):
-    return Store(tmp_path / "test.sqlite")
+    return Store(tmp_path / "test.sqlite", TokenCipher(Fernet.generate_key().decode()))
 
 
 async def test_client_roundtrip(store):
@@ -75,3 +77,101 @@ async def test_refresh_token_single_use_delete(store):
     assert await store.get_refresh_token("rt1") is not None
     await store.delete_refresh_token("rt1")
     assert await store.get_refresh_token("rt1") is None
+
+
+async def test_nextcloud_tokens_and_client_secret_are_encrypted_at_rest(tmp_path):
+    """Brief §7: Nextcloud tokens and DCR client secrets must be encrypted at
+    rest. Prove it by reading the raw file bytes — the plaintext must not
+    appear anywhere in storage, only via the Store's own decrypt path."""
+    db_path = tmp_path / "encrypted.sqlite"
+    store = Store(db_path, TokenCipher(Fernet.generate_key().decode()))
+
+    secret_nc_access = "super-secret-nc-access-token"
+    secret_nc_refresh = "super-secret-nc-refresh-token"
+    secret_client_secret = "super-secret-dcr-client-secret"
+
+    await store.save_auth_code(
+        "code1", client_id="c1", scopes=["files"], expires_at=time.time() + 300,
+        code_challenge="chal", redirect_uri="https://claude.ai/api/mcp/auth_callback",
+        redirect_uri_explicit=True, resource=None, subject="jan",
+        nc_access_token=secret_nc_access, nc_refresh_token=secret_nc_refresh,
+        nc_token_expires_at=time.time() + 3600,
+    )
+    await store.save_client("c1", {"client_id": "c1", "client_secret": secret_client_secret})
+
+    raw = db_path.read_bytes()
+    assert secret_nc_access.encode() not in raw
+    assert secret_nc_refresh.encode() not in raw
+    assert secret_client_secret.encode() not in raw
+
+    # ... but the Store's own decrypt path still recovers them correctly.
+    auth_code = await store.get_auth_code("code1")
+    assert auth_code["nc_access_token"] == secret_nc_access
+    assert auth_code["nc_refresh_token"] == secret_nc_refresh
+    client = await store.get_client("c1")
+    assert client["client_secret"] == secret_client_secret
+
+
+async def test_wrong_encryption_key_fails_loudly(tmp_path):
+    """A wrong/rotated key must raise, never silently return garbage or an
+    empty credential."""
+    db_path = tmp_path / "test.sqlite"
+    store = Store(db_path, TokenCipher(Fernet.generate_key().decode()))
+    await store.save_auth_code(
+        "code1", client_id="c1", scopes=[], expires_at=time.time() + 300,
+        code_challenge="chal", redirect_uri="https://claude.ai/api/mcp/auth_callback",
+        redirect_uri_explicit=True, resource=None, subject="jan",
+        nc_access_token="acc", nc_refresh_token="ref", nc_token_expires_at=time.time() + 3600,
+    )
+
+    store_wrong_key = Store(db_path, TokenCipher(Fernet.generate_key().decode()))
+    with pytest.raises(DecryptionError):
+        await store_wrong_key.get_auth_code("code1")
+
+
+async def test_cleanup_expired_removes_stale_rows_only(store):
+    now = time.time()
+    # Expired auth code -> removed.
+    await store.save_auth_code(
+        "expired-code", client_id="c1", scopes=[], expires_at=now - 10,
+        code_challenge="chal", redirect_uri="https://claude.ai/api/mcp/auth_callback",
+        redirect_uri_explicit=True, resource=None, subject="jan",
+        nc_access_token="a", nc_refresh_token="b", nc_token_expires_at=now + 3600,
+    )
+    # Still-valid auth code -> kept.
+    await store.save_auth_code(
+        "fresh-code", client_id="c1", scopes=[], expires_at=now + 300,
+        code_challenge="chal", redirect_uri="https://claude.ai/api/mcp/auth_callback",
+        redirect_uri_explicit=True, resource=None, subject="jan",
+        nc_access_token="a", nc_refresh_token="b", nc_token_expires_at=now + 3600,
+    )
+    # Expired access/refresh token pair -> removed.
+    await store.save_access_token(
+        "expired-at", client_id="c1", scopes=[], expires_at=int(now - 10), resource=None,
+        subject="jan", nc_access_token="a", nc_refresh_token="b", nc_token_expires_at=now + 3600,
+    )
+    # Access token with no expiry -> kept (expires_at IS NULL means "no TTL set").
+    await store.save_access_token(
+        "no-expiry-at", client_id="c1", scopes=[], expires_at=None, resource=None,
+        subject="jan", nc_access_token="a", nc_refresh_token="b", nc_token_expires_at=now + 3600,
+    )
+    # Stale pending authorization (well past the TTL) -> removed.
+    await store._run(
+        store._save_pending, "stale-state",
+        {"client_id": "c1", "redirect_uri": "https://x/", "redirect_uri_explicit": True,
+         "code_challenge": "c", "scopes": None, "claude_state": None, "resource": None},
+    )
+    await store._run(
+        store._conn.execute,
+        "UPDATE pending_authorizations SET created_at = ? WHERE nc_state = ?",
+        (int(now - 10000), "stale-state"),
+    )
+    await store._run(store._conn.commit)
+
+    await store.cleanup_expired(pending_max_age=600)
+
+    assert await store.get_auth_code("expired-code") is None
+    assert await store.get_auth_code("fresh-code") is not None
+    assert await store.get_access_token("expired-at") is None
+    assert await store.get_access_token("no-expiry-at") is not None
+    assert await store.pop_pending_authorization("stale-state") is None

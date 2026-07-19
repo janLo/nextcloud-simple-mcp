@@ -27,7 +27,9 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from . import __version__
 from .auth.provider import NextcloudAuthProvider
 from .config import Config
+from .logging_config import SafeAccessLogMiddleware
 from .nextcloud.oauth import NextcloudOAuthClient
+from .session.encryption import TokenCipher
 from .session.store import Store
 from .tools import register_tools
 
@@ -35,7 +37,8 @@ logger = logging.getLogger("ncmcp")
 
 cfg = Config.from_env()
 
-store = Store(cfg.db_path)
+cipher = TokenCipher(cfg.encryption_key)
+store = Store(cfg.db_path, cipher)
 nc_client = NextcloudOAuthClient(
     base_url=cfg.nextcloud_base_url,
     client_id=cfg.nextcloud_client_id,
@@ -46,6 +49,7 @@ auth_provider = NextcloudAuthProvider(
     store=store,
     nc_client=nc_client,
     allowed_redirect_uris=set(cfg.allowed_redirect_uris),
+    refresh_token_ttl=cfg.refresh_token_ttl_days * 86400,
 )
 
 mcp = FastMCP(
@@ -130,4 +134,8 @@ def _loopback_handoff_page(redirect_url: str) -> str:
 
 register_tools(mcp, cfg.nextcloud_base_url)
 
-app = mcp.streamable_http_app()
+# SafeAccessLogMiddleware, not uvicorn's default access log (disabled in
+# __main__.py) — the default one includes the full query string, which for
+# /nextcloud/callback and /authorize carries Nextcloud's one-time
+# authorization code / PKCE data. See logging_config.py.
+app = SafeAccessLogMiddleware(mcp.streamable_http_app())

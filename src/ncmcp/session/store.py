@@ -5,10 +5,12 @@ while we bounce through Nextcloud's own login, and our own minted
 authorization codes / access tokens / refresh tokens — each carrying the
 associated Nextcloud tokens + username needed to act as that user later.
 
-Plaintext for now. Encryption at rest is explicitly scoped to M5 (see the
-project plan) so the OAuth flow gets proven correct first; the file lives in
-the named docker volume (not baked into the image) and is created with 0600
-permissions.
+The Nextcloud tokens (`nc_access_token`/`nc_refresh_token` — full account
+access) and each DCR client's `client_secret` are encrypted at rest via
+`TokenCipher` (brief §7). Our own opaque façade tokens stay in plaintext
+since they're also the lookup keys (see encryption.py's docstring for why).
+The file lives in the named docker volume (not baked into the image) and is
+created with 0600 permissions.
 
 Synchronous sqlite3 wrapped in `asyncio.to_thread` per call — the
 OAuthAuthorizationServerProvider protocol is async, and this is a low-volume
@@ -26,14 +28,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .encryption import TokenCipher
+
 
 def _row_to_dict(cursor: sqlite3.Cursor, row: tuple) -> dict[str, Any]:
     return {desc[0]: value for desc, value in zip(cursor.description, row, strict=True)}
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, cipher: TokenCipher):
         self._path = path
+        self._cipher = cipher
         path.parent.mkdir(parents=True, exist_ok=True)
         is_new = not path.exists()
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
@@ -119,15 +124,23 @@ class Store:
     def _get_client(self, client_id: str) -> dict[str, Any] | None:
         cur = self._conn.execute("SELECT data FROM oauth_clients WHERE client_id = ?", (client_id,))
         row = cur.fetchone()
-        return json.loads(row[0]) if row else None
+        if row is None:
+            return None
+        data = json.loads(row[0])
+        if data.get("client_secret"):
+            data["client_secret"] = self._cipher.decrypt(data["client_secret"])
+        return data
 
     async def get_client(self, client_id: str) -> dict[str, Any] | None:
         return await self._run(self._get_client, client_id)
 
     def _save_client(self, client_id: str, data: dict[str, Any]) -> None:
+        to_store = dict(data)
+        if to_store.get("client_secret"):
+            to_store["client_secret"] = self._cipher.encrypt(to_store["client_secret"])
         self._conn.execute(
             "INSERT OR REPLACE INTO oauth_clients (client_id, data, created_at) VALUES (?, ?, ?)",
-            (client_id, json.dumps(data), int(time.time())),
+            (client_id, json.dumps(to_store), int(time.time())),
         )
         self._conn.commit()
 
@@ -194,8 +207,8 @@ class Store:
                 int(fields["redirect_uri_explicit"]),
                 fields.get("resource"),
                 fields["subject"],
-                fields["nc_access_token"],
-                fields["nc_refresh_token"],
+                self._cipher.encrypt(fields["nc_access_token"]),
+                self._cipher.encrypt(fields["nc_refresh_token"]),
                 fields["nc_token_expires_at"],
                 int(time.time()),
             ),
@@ -213,6 +226,8 @@ class Store:
         data = _row_to_dict(cur, row)
         data["scopes"] = json.loads(data["scopes"]) if data["scopes"] else []
         data["redirect_uri_explicit"] = bool(data["redirect_uri_explicit"])
+        data["nc_access_token"] = self._cipher.decrypt(data["nc_access_token"])
+        data["nc_refresh_token"] = self._cipher.decrypt(data["nc_refresh_token"])
         return data
 
     async def get_auth_code(self, code: str) -> dict[str, Any] | None:
@@ -241,8 +256,8 @@ class Store:
                 fields.get("expires_at"),
                 fields.get("resource"),
                 fields["subject"],
-                fields["nc_access_token"],
-                fields["nc_refresh_token"],
+                self._cipher.encrypt(fields["nc_access_token"]),
+                self._cipher.encrypt(fields["nc_refresh_token"]),
                 fields["nc_token_expires_at"],
                 int(time.time()),
             ),
@@ -259,6 +274,8 @@ class Store:
             return None
         data = _row_to_dict(cur, row)
         data["scopes"] = json.loads(data["scopes"]) if data["scopes"] else []
+        data["nc_access_token"] = self._cipher.decrypt(data["nc_access_token"])
+        data["nc_refresh_token"] = self._cipher.decrypt(data["nc_refresh_token"])
         return data
 
     async def get_access_token(self, token: str) -> dict[str, Any] | None:
@@ -286,8 +303,8 @@ class Store:
                 fields.get("expires_at"),
                 fields["subject"],
                 fields["access_token"],
-                fields["nc_access_token"],
-                fields["nc_refresh_token"],
+                self._cipher.encrypt(fields["nc_access_token"]),
+                self._cipher.encrypt(fields["nc_refresh_token"]),
                 fields["nc_token_expires_at"],
                 int(time.time()),
             ),
@@ -304,6 +321,8 @@ class Store:
             return None
         data = _row_to_dict(cur, row)
         data["scopes"] = json.loads(data["scopes"]) if data["scopes"] else []
+        data["nc_access_token"] = self._cipher.decrypt(data["nc_access_token"])
+        data["nc_refresh_token"] = self._cipher.decrypt(data["nc_refresh_token"])
         return data
 
     async def get_refresh_token(self, token: str) -> dict[str, Any] | None:
@@ -316,3 +335,28 @@ class Store:
     async def delete_refresh_token(self, token: str) -> None:
         """Consume the token so it can't be reused — single-use rotation."""
         await self._run(self._delete_refresh_token, token)
+
+    # -- hygiene: opportunistic cleanup of stale rows ------------------------ #
+
+    def _cleanup_expired(self, now: float, pending_max_age: float) -> None:
+        self._conn.execute("DELETE FROM auth_codes WHERE expires_at < ?", (now,))
+        self._conn.execute(
+            "DELETE FROM access_tokens WHERE expires_at IS NOT NULL AND expires_at < ?", (now,)
+        )
+        self._conn.execute(
+            "DELETE FROM refresh_tokens WHERE expires_at IS NOT NULL AND expires_at < ?", (now,)
+        )
+        # Pending authorizations have no expires_at of their own — they're
+        # meant to be consumed within minutes by the Nextcloud callback.
+        self._conn.execute(
+            "DELETE FROM pending_authorizations WHERE created_at < ?", (now - pending_max_age,)
+        )
+        self._conn.commit()
+
+    async def cleanup_expired(self, pending_max_age: float) -> None:
+        """Delete rows past their expiry so the store doesn't grow
+        unboundedly over a long-running server's lifetime. Called
+        opportunistically from hot paths (authorize/mint) rather than on a
+        background schedule — simpler, and sufficient at this server's
+        traffic volume."""
+        await self._run(self._cleanup_expired, time.time(), pending_max_age)

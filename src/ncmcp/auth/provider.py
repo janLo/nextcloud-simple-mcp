@@ -74,11 +74,17 @@ class NextcloudAuthProvider(
         nc_client: NextcloudOAuthClient,
         allowed_redirect_uris: set[str],
         access_token_ttl: int = 3600,
+        refresh_token_ttl: int | None = None,
     ):
         self.store = store
         self.nc_client = nc_client
         self.allowed_redirect_uris = allowed_redirect_uris
         self.access_token_ttl = access_token_ttl
+        # None means "never expire" — kept as an explicit opt-out rather than
+        # a magic sentinel, since Nextcloud's own refresh-token expiry
+        # behavior is ambiguous (see the plan's M3 findings) and forcing our
+        # own TTL is a deliberate safety net, not a mirror of upstream.
+        self.refresh_token_ttl = refresh_token_ttl
 
     # -- DCR ---------------------------------------------------------------- #
 
@@ -271,9 +277,14 @@ class NextcloudAuthProvider(
         nc_refresh_token: str,
         nc_token_expires_at: float,
     ) -> OAuthToken:
+        await self.store.cleanup_expired(pending_max_age=PENDING_AUTH_TTL_SECONDS)
+
         access_token = secrets.token_urlsafe(32)
         refresh_token = secrets.token_urlsafe(32)
         expires_at = int(time.time()) + self.access_token_ttl
+        refresh_expires_at = (
+            int(time.time()) + self.refresh_token_ttl if self.refresh_token_ttl else None
+        )
 
         await self.store.save_access_token(
             access_token,
@@ -290,7 +301,7 @@ class NextcloudAuthProvider(
             refresh_token,
             client_id=client_id,
             scopes=scopes,
-            expires_at=None,
+            expires_at=refresh_expires_at,
             subject=subject,
             access_token=access_token,
             nc_access_token=nc_access_token,

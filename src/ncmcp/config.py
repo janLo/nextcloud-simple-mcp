@@ -27,6 +27,17 @@ class Config:
     nextcloud_client_id: str
     nextcloud_client_secret: str
 
+    # Fernet key encrypting Nextcloud tokens + DCR client secrets at rest
+    # (brief §7). Required — no silent unencrypted fallback for security-
+    # relevant config. Generate with:
+    #   python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    encryption_key: str
+
+    # How long our own issued refresh tokens live before they must be
+    # re-authorized from scratch (a safety net independent of Nextcloud's own
+    # — ambiguous, see the plan's M3 findings — refresh token behavior).
+    refresh_token_ttl_days: int
+
     data_dir: Path
 
     # Redirect URIs DCR is allowed to register for downstream (Claude) clients.
@@ -47,6 +58,14 @@ class Config:
         dev_redirects = os.environ.get("NCMCP_DEV_REDIRECT_URIS", "")
         allowed = {CLAUDE_REDIRECT_URI} | {u.strip() for u in dev_redirects.split(",") if u.strip()}
 
+        encryption_key = os.environ.get("NCMCP_ENCRYPTION_KEY", "")
+        if not encryption_key:
+            raise RuntimeError(
+                "NCMCP_ENCRYPTION_KEY is required (encrypts Nextcloud tokens at rest). "
+                'Generate one with: python3 -c "from cryptography.fernet import Fernet; '
+                'print(Fernet.generate_key().decode())" and add it to .env'
+            )
+
         return cls(
             host=os.environ.get("NCMCP_HOST", "0.0.0.0"),
             port=int(os.environ.get("NCMCP_PORT", "8000")),
@@ -55,6 +74,8 @@ class Config:
             nextcloud_base_url=os.environ.get("NEXTCLOUD_BASE_URL", "").rstrip("/"),
             nextcloud_client_id=os.environ.get("NEXTCLOUD_OAUTH_CLIENT_ID", ""),
             nextcloud_client_secret=os.environ.get("NEXTCLOUD_OAUTH_CLIENT_SECRET", ""),
+            encryption_key=encryption_key,
+            refresh_token_ttl_days=int(os.environ.get("NCMCP_REFRESH_TOKEN_TTL_DAYS", "90")),
             data_dir=Path(os.environ.get("NCMCP_DATA_DIR", "./data")),
             allowed_redirect_uris=frozenset(allowed),
         )
