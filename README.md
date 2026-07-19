@@ -175,6 +175,25 @@ mismatch between what Claude expects back and what this server sent. Check:
 `docker compose logs ncmcp` for the `Nextcloud callback OK; redirecting browser to ...` line
 and confirm the host matches `NCMCP_PUBLIC_BASE_URL` exactly.
 
+**"Zugriff verboten" / "Status-Token stimmen nicht überein" on Nextcloud's own grant
+page, in Chrome/Chromium/Edge/Safari — try Firefox.** This is a Nextcloud bug, not this
+project: its OAuth grant page's submit button isn't disabled after the first click, so a
+second click (or the browser's own retry behavior) double-submits the form and invalidates
+the single-use state token. Confirmed via server-side log correlation (this server's own
+logs, both nginx access logs, and Nextcloud's application log) that the server completes
+correctly on every attempt regardless — the failure is entirely client-side, in the
+browser's interaction with Nextcloud's page, after this server has already done its job.
+This exact bug was reported and fixed once
+([nextcloud/server#33164](https://github.com/nextcloud/server/issues/33164),
+fixed by [PR #33166](https://github.com/nextcloud/server/pull/33166) in 2022) — but the fix
+only touched the old `core/js/login/grant.js`, which no longer exists. Nextcloud's later
+rewrite of this page as a Vue component
+([`core/src/views/LoginFlowGrant.vue`](https://github.com/nextcloud/server/blob/master/core/src/views/LoginFlowGrant.vue))
+reintroduced the same bug — its submit button has no disabled/loading state at all. No
+open issue tracking the regression as of this writing, and no server-side workaround is
+possible (Nextcloud's own frontend, outside this project's control) — Firefox is simply
+unaffected.
+
 **Wrong issuer URL** — see the callout above. Verify directly:
 ```sh
 curl https://<your-subdomain>/.well-known/oauth-authorization-server
