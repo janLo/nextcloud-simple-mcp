@@ -1,5 +1,7 @@
 # ncmcp — self-hosted Nextcloud MCP server
 
+[![CI](https://github.com/janLo/nextcloud-simple-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/janLo/nextcloud-simple-mcp/actions/workflows/ci.yml)
+
 A self-hosted remote [MCP](https://modelcontextprotocol.io) server that exposes your
 Nextcloud (Files, Calendar, Notes, and server-side search) as tools for a Claude.ai
 custom connector. It runs beside your Nextcloud, behind your reverse proxy, and
@@ -88,6 +90,11 @@ curl http://127.0.0.1:8000/health
 
 The container binds only to `127.0.0.1:8000` — it is not reachable except through your
 reverse proxy. Put that proxy in front of it (see below) before pointing Claude at it.
+
+`docker compose up -d` builds the image locally from the `Dockerfile`. CI also publishes a
+pre-built image to `ghcr.io/janlo/nextcloud-simple-mcp` on every push to `main` (tagged
+`latest`) and on version tags, if you'd rather pull than build — replace `build: .` with
+`image: ghcr.io/janlo/nextcloud-simple-mcp:latest` in `docker-compose.yml`.
 
 ## Reverse proxy
 
