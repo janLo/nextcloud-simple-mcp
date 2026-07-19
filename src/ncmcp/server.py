@@ -16,11 +16,12 @@ from __future__ import annotations
 import logging
 
 import html
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from mcp.server.auth.provider import AuthorizeError
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
@@ -54,7 +55,11 @@ auth_provider = NextcloudAuthProvider(
 
 mcp = FastMCP(
     name="ncmcp",
-    instructions="Self-hosted Nextcloud MCP server (real tools land in M4).",
+    instructions=(
+        "Self-hosted Nextcloud MCP server. Exposes Files (WebDAV), Calendar (CalDAV), "
+        "Notes, and server-side search, acting as the authenticated user's own "
+        "Nextcloud identity."
+    ),
     host=cfg.host,
     port=cfg.port,
     streamable_http_path="/mcp",
@@ -64,6 +69,15 @@ mcp = FastMCP(
         resource_server_url=cfg.public_base_url.rstrip("/") + "/mcp",
         client_registration_options=ClientRegistrationOptions(enabled=True),
         revocation_options=RevocationOptions(enabled=True),
+    ),
+    # DNS-rebinding protection for the /mcp transport. FastMCP only
+    # auto-enables this when host is 127.0.0.1/localhost; ours runs as
+    # 0.0.0.0 for Docker port mapping, so it stayed OFF until this fix
+    # (flagged in the plan's M2 findings, dropped before M5 shipped).
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=cfg.transport_allowed_hosts,
+        allowed_origins=cfg.transport_allowed_origins,
     ),
 )
 

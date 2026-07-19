@@ -338,7 +338,7 @@ class Store:
 
     # -- hygiene: opportunistic cleanup of stale rows ------------------------ #
 
-    def _cleanup_expired(self, now: float, pending_max_age: float) -> None:
+    def _cleanup_expired(self, now: float, pending_max_age: float, client_max_age: float) -> None:
         self._conn.execute("DELETE FROM auth_codes WHERE expires_at < ?", (now,))
         self._conn.execute(
             "DELETE FROM access_tokens WHERE expires_at IS NOT NULL AND expires_at < ?", (now,)
@@ -351,12 +351,25 @@ class Store:
         self._conn.execute(
             "DELETE FROM pending_authorizations WHERE created_at < ?", (now - pending_max_age,)
         )
+        # DCR registers a fresh client per new connection (e.g. every Claude
+        # reconnect, every local test run) — old ones accumulate forever
+        # otherwise. Only delete clients that are both old AND have no
+        # active tokens (runs after the token DELETEs above, so a client
+        # whose last token just expired in this same pass is eligible too).
+        self._conn.execute(
+            """DELETE FROM oauth_clients WHERE created_at < ?
+               AND client_id NOT IN (SELECT client_id FROM access_tokens)
+               AND client_id NOT IN (SELECT client_id FROM refresh_tokens)""",
+            (now - client_max_age,),
+        )
         self._conn.commit()
 
-    async def cleanup_expired(self, pending_max_age: float) -> None:
+    async def cleanup_expired(
+        self, pending_max_age: float, client_max_age: float = 30 * 86400
+    ) -> None:
         """Delete rows past their expiry so the store doesn't grow
         unboundedly over a long-running server's lifetime. Called
         opportunistically from hot paths (authorize/mint) rather than on a
         background schedule — simpler, and sufficient at this server's
         traffic volume."""
-        await self._run(self._cleanup_expired, time.time(), pending_max_age)
+        await self._run(self._cleanup_expired, time.time(), pending_max_age, client_max_age)

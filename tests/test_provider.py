@@ -188,3 +188,41 @@ async def test_refresh_calls_upstream_when_nc_token_near_expiry(provider, nc_cli
     refresh_obj = await provider.load_refresh_token(client, oauth_token.refresh_token)
     await provider.exchange_refresh_token(client, refresh_obj, ["files"])
     assert nc_client.refreshed_tokens == ["nc-old-refresh"]
+
+
+async def test_mint_tokens_caps_expiry_to_embedded_nc_token(provider):
+    """Regression: a façade access token must never outlive the Nextcloud
+    token it wraps, or tool calls 401 against Nextcloud while our own token
+    still validates, with nothing prompting Claude to refresh."""
+    client = make_client_info()
+    await provider.register_client(client)
+
+    oauth_token = await provider._mint_tokens(
+        client_id=client.client_id,
+        scopes=["files"],
+        resource=None,
+        subject="jan",
+        nc_access_token="nc-acc",
+        nc_refresh_token="nc-ref",
+        nc_token_expires_at=time.time() + 600,  # well outside the 300s refresh margin
+    )
+    # Capped to ~600-60=540s, not the flat 3600s access_token_ttl.
+    assert 500 <= oauth_token.expires_in <= 545
+
+
+async def test_mint_tokens_uses_flat_ttl_when_nc_token_outlives_it(provider):
+    """The cap only bites when the NC token expires sooner than our flat TTL
+    — when it doesn't, we still use the normal access_token_ttl."""
+    client = make_client_info()
+    await provider.register_client(client)
+
+    oauth_token = await provider._mint_tokens(
+        client_id=client.client_id,
+        scopes=["files"],
+        resource=None,
+        subject="jan",
+        nc_access_token="nc-acc",
+        nc_refresh_token="nc-ref",
+        nc_token_expires_at=time.time() + 999999,  # far in the future
+    )
+    assert 3595 <= oauth_token.expires_in <= 3600

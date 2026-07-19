@@ -68,7 +68,7 @@ async def list_events(
 async def get_event(ctx: NextcloudUserContext, calendar_id: str, uid: str) -> dict:
     async with _client(ctx) as client:
         calendar = await _get_calendar(client, calendar_id)
-        event = await calendar.event_by_uid(uid)
+        event = await calendar.get_event_by_uid(uid)
         return _event_summary(event)
 
 
@@ -104,7 +104,7 @@ async def update_event(
 ) -> dict:
     async with _client(ctx) as client:
         calendar = await _get_calendar(client, calendar_id)
-        event = await calendar.event_by_uid(uid)
+        event = await calendar.get_event_by_uid(uid)
         comp = event.icalendar_component
         if summary is not None:
             comp["summary"] = summary
@@ -123,5 +123,5 @@ async def update_event(
 async def delete_event(ctx: NextcloudUserContext, calendar_id: str, uid: str) -> None:
     async with _client(ctx) as client:
         calendar = await _get_calendar(client, calendar_id)
-        event = await calendar.event_by_uid(uid)
+        event = await calendar.get_event_by_uid(uid)
         await event.delete()

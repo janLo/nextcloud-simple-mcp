@@ -50,4 +50,10 @@ class SafeAccessLogMiddleware:
 
         await self.app(scope, receive, send_wrapper)
         duration_ms = (time.monotonic() - start) * 1000
-        self.logger.info("%s %s -> %s (%.1fms)", method, path, status.get("code", "?"), duration_ms)
+        code = status.get("code", "?")
+        # The compose healthcheck hits /health every 30s — a successful check
+        # is not interesting and just drowns out real traffic. Still log a
+        # failing healthcheck, since that's exactly when you'd want to see it.
+        if path == "/health" and isinstance(code, int) and 200 <= code < 300:
+            return
+        self.logger.info("%s %s -> %s (%.1fms)", method, path, code, duration_ms)

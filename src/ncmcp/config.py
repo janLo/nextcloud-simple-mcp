@@ -5,6 +5,13 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
+
+# Loopback variants always allowed, independent of the deployed public host —
+# needed for local dev/testing (scripts/e2e-oauth-flow.py, MCP Inspector
+# hitting 127.0.0.1:8000 directly) regardless of NCMCP_PUBLIC_BASE_URL.
+_LOOPBACK_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+_LOOPBACK_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
 
 CLAUDE_REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
 NEXTCLOUD_CALLBACK_PATH = "/nextcloud/callback"
@@ -48,6 +55,32 @@ class Config:
     @property
     def nextcloud_redirect_uri(self) -> str:
         return self.public_base_url.rstrip("/") + NEXTCLOUD_CALLBACK_PATH
+
+    @property
+    def transport_allowed_hosts(self) -> list[str]:
+        """Host header allow-list for the MCP transport's DNS-rebinding
+        protection (brief M2 finding: FastMCP only auto-enables this when
+        host is 127.0.0.1/localhost — ours runs as 0.0.0.0 for Docker port
+        mapping, so it must be set explicitly). Always includes the deployed
+        public host (bare, and with an explicit port via `:*`) plus loopback
+        variants for local dev/testing."""
+        public_host = urlsplit(self.public_base_url).hostname
+        hosts = list(_LOOPBACK_HOSTS)
+        if public_host:
+            hosts += [public_host, f"{public_host}:*"]
+        return hosts
+
+    @property
+    def transport_allowed_origins(self) -> list[str]:
+        """Origin allow-list, same reasoning as transport_allowed_hosts.
+        Mainly matters for browser-based MCP clients (e.g. Inspector's web
+        UI) — server-to-server calls (Claude's backend) typically send no
+        Origin header at all, which the SDK already treats as same-origin."""
+        parts = urlsplit(self.public_base_url)
+        origins = list(_LOOPBACK_ORIGINS)
+        if parts.hostname:
+            origins += [f"{parts.scheme}://{parts.hostname}", f"{parts.scheme}://{parts.hostname}:*"]
+        return origins
 
     @property
     def db_path(self) -> Path:

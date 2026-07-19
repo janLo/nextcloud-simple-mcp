@@ -168,10 +168,36 @@ async def test_cleanup_expired_removes_stale_rows_only(store):
     )
     await store._run(store._conn.commit)
 
-    await store.cleanup_expired(pending_max_age=600)
+    # Old orphan client (no tokens reference it) -> removed.
+    await store.save_client("stale-orphan-client", {"client_id": "stale-orphan-client"})
+    await store._run(
+        store._conn.execute,
+        "UPDATE oauth_clients SET created_at = ? WHERE client_id = ?",
+        (int(now - 40 * 86400), "stale-orphan-client"),
+    )
+    # Old client but still referenced by a live token -> kept.
+    await store.save_client("stale-active-client", {"client_id": "stale-active-client"})
+    await store._run(
+        store._conn.execute,
+        "UPDATE oauth_clients SET created_at = ? WHERE client_id = ?",
+        (int(now - 40 * 86400), "stale-active-client"),
+    )
+    await store.save_access_token(
+        "still-active-at", client_id="stale-active-client", scopes=[], expires_at=None,
+        resource=None, subject="jan", nc_access_token="a", nc_refresh_token="b",
+        nc_token_expires_at=now + 3600,
+    )
+    # Recently-registered orphan client -> kept (not old enough yet).
+    await store.save_client("fresh-orphan-client", {"client_id": "fresh-orphan-client"})
+    await store._run(store._conn.commit)
+
+    await store.cleanup_expired(pending_max_age=600, client_max_age=30 * 86400)
 
     assert await store.get_auth_code("expired-code") is None
     assert await store.get_auth_code("fresh-code") is not None
     assert await store.get_access_token("expired-at") is None
     assert await store.get_access_token("no-expiry-at") is not None
     assert await store.pop_pending_authorization("stale-state") is None
+    assert await store.get_client("stale-orphan-client") is None
+    assert await store.get_client("stale-active-client") is not None
+    assert await store.get_client("fresh-orphan-client") is not None

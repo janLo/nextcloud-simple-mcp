@@ -281,7 +281,16 @@ class NextcloudAuthProvider(
 
         access_token = secrets.token_urlsafe(32)
         refresh_token = secrets.token_urlsafe(32)
-        expires_at = int(time.time()) + self.access_token_ttl
+        now = int(time.time())
+        # Cap our token's expiry to the embedded Nextcloud token's actual
+        # expiry (minus a safety margin), never just the flat TTL. Otherwise
+        # a façade token can outlive the NC token it wraps — e.g. minted on a
+        # refresh where the upstream 300s margin didn't trigger a fresh NC
+        # token — and every tool call would 401 against Nextcloud while our
+        # own token still validates, with nothing prompting Claude to retry.
+        # The max(..., now + 60) floor guards against an already-near-expiry
+        # NC token producing a token that's effectively dead on arrival.
+        expires_at = max(min(now + self.access_token_ttl, int(nc_token_expires_at) - 60), now + 60)
         refresh_expires_at = (
             int(time.time()) + self.refresh_token_ttl if self.refresh_token_ttl else None
         )
@@ -311,7 +320,7 @@ class NextcloudAuthProvider(
         return OAuthToken(
             access_token=access_token,
             token_type="Bearer",
-            expires_in=self.access_token_ttl,
+            expires_in=expires_at - now,
             scope=" ".join(scopes) if scopes else None,
             refresh_token=refresh_token,
         )
