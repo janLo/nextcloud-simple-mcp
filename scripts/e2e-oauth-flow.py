@@ -222,24 +222,93 @@ def main():
     print(f"refresh_token: {redact(refresh_token)}")
     print(f"expires_in:    {tokens.get('expires_in')}s")
 
-    # 5. Authenticated MCP call, using the real SDK client (same code path Claude uses)
-    print("\n== Authenticated MCP call (real SDK streamable-http client) ==")
+    # 5. M4: exercise the real Nextcloud tools, read-only, via the real SDK client
+    # (same code path Claude uses). No create/write/delete against real data here.
+    print("\n== M4 tool calls against the real Nextcloud instance (real SDK client) ==")
 
-    async def call_tool(token: str) -> str:
+    EXPECTED_TOOLS = {
+        "list_files", "read_file", "write_file", "delete_file",
+        "create_folder", "move_file", "copy_file",
+        "list_calendars", "list_events", "get_event",
+        "create_event", "update_event", "delete_event",
+        "list_notes", "get_note", "create_note", "update_note", "delete_note",
+        "search_content",
+    }
+
+    def tool_text(result) -> str:
+        return result.content[0].text if result.content else ""
+
+    def tool_value(result):
+        """FastMCP wraps non-object-with-string-keys return types (including
+        plain `list`/`dict`) as structuredContent={"result": ...} — and for
+        list results, .content is one TextContent block PER ITEM, not one
+        combined JSON array, so reading .content[0].text alone silently
+        drops everything past the first entry. structuredContent is the
+        reliable field; it's also what a real client would use for
+        programmatic consumption rather than reassembling text blocks."""
+        sc = result.structuredContent
+        if isinstance(sc, dict) and "result" in sc and len(sc) == 1:
+            return sc["result"]
+        if sc is not None:
+            return sc
+        return tool_text(result)  # tools with no output schema (rare here)
+
+    async def run_m4_checks(token: str) -> None:
         async with streamablehttp_client(
             f"{base}/mcp", headers={"Authorization": f"Bearer {token}"}
         ) as (read, write, _get_session_id):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 tools = await session.list_tools()
-                names = [t.name for t in tools.tools]
-                assert "hello" in names, f"hello tool missing from {names}"
-                result = await session.call_tool("hello", {"name": "e2e"})
-                return result.content[0].text
+                names = {t.name for t in tools.tools}
+                missing = EXPECTED_TOOLS - names
+                assert not missing, f"tools missing: {missing}"
+                print(f"tools registered: {len(names)} (expected {len(EXPECTED_TOOLS)}) OK")
 
-    text = anyio.run(call_tool, access_token)
-    print(f"tool result: {text!r}")
-    assert "Hello, e2e" in text
+                async def list_dir(path: str, verbose: bool = False) -> list[dict]:
+                    result = await session.call_tool("list_files", {"path": path})
+                    entries = tool_value(result) or []
+                    if verbose:
+                        print(f"list_files({path!r}): {len(entries)} entries, "
+                              f"e.g. {entries[:3]}")
+                    return entries
+
+                root_entries = await list_dir("/", verbose=True)
+
+                # BFS a few levels for a plain file to prove read_file works too —
+                # this account's root only has a hidden .sync folder.
+                first_file = None
+                queue = [(e, 0) for e in root_entries if isinstance(e, dict)]
+                visited_dirs = 0
+                while queue and first_file is None and visited_dirs < 15:
+                    entry, depth = queue.pop(0)
+                    if entry.get("type") == "file":
+                        first_file = entry
+                        break
+                    if entry.get("type") == "directory" and depth < 3:
+                        visited_dirs += 1
+                        children = await list_dir(entry["path"])
+                        queue.extend((c, depth + 1) for c in children if isinstance(c, dict))
+
+                if first_file:
+                    content = await session.call_tool("read_file", {"path": first_file["path"]})
+                    print(f"read_file({first_file['path']!r}): {tool_text(content)[:200]!r}")
+                else:
+                    print(f"read_file: skipped (no plain file found within {visited_dirs} dirs searched)")
+
+                calendars = await session.call_tool("list_calendars", {})
+                cal_list = tool_value(calendars) or []
+                print(f"list_calendars(): {len(cal_list)} calendar(s): {cal_list}")
+
+                notes_result = await session.call_tool("list_notes", {})
+                notes_list = tool_value(notes_result) or []
+                print(f"list_notes(): {len(notes_list)} note(s), e.g. {notes_list[:3]}")
+
+                search = await session.call_tool("search_content", {"query": "a", "limit": 5})
+                search_list = tool_value(search) or []
+                print(f"search_content('a'): {len(search_list)} result(s), e.g. {search_list[:2]}")
+
+    anyio.run(run_m4_checks, access_token)
 
     # 6. Refresh rotation
     print("\n== Refresh ==")
@@ -278,17 +347,24 @@ def main():
           f"({'rejected (good)' if resp.status_code != 200 else 'STILL ACCEPTED (bug!)'})")
     assert resp.status_code != 200
 
+    async def can_list_calendars(token: str) -> bool:
+        try:
+            async with streamablehttp_client(
+                f"{base}/mcp", headers={"Authorization": f"Bearer {token}"}
+            ) as (read, write, _get_session_id):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    await session.call_tool("list_calendars", {})
+                    return True
+        except Exception:
+            return False
+
     # new access token must still work
-    text2 = anyio.run(call_tool, new_access)
-    print(f"post-refresh tool result: {text2!r}")
-    assert "Hello, e2e" in text2
+    assert anyio.run(can_list_calendars, new_access), "post-refresh access token doesn't work"
+    print("post-refresh tool call: OK")
 
     # old access token must now be dead (invalidated on refresh rotation)
-    old_dead = False
-    try:
-        anyio.run(call_tool, access_token)
-    except Exception:
-        old_dead = True
+    old_dead = not anyio.run(can_list_calendars, access_token)
     print(f"old access token after refresh: {'rejected (good)' if old_dead else 'STILL WORKS (bug!)'}")
     assert old_dead
 

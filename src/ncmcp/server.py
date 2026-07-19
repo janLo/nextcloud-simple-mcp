@@ -29,6 +29,7 @@ from .auth.provider import NextcloudAuthProvider
 from .config import Config
 from .nextcloud.oauth import NextcloudOAuthClient
 from .session.store import Store
+from .tools import register_tools
 
 logger = logging.getLogger("ncmcp")
 
@@ -127,11 +128,6 @@ def _loopback_handoff_page(redirect_url: str) -> str:
 </body></html>"""
 
 
-@mcp.tool()
-def hello(name: str = "world") -> str:
-    """Placeholder tool proving the MCP transport works end to end. Removed once
-    real Nextcloud tools land in M4."""
-    return f"Hello, {name}! This is the ncmcp skeleton (M2/M3)."
-
+register_tools(mcp, cfg.nextcloud_base_url)
 
 app = mcp.streamable_http_app()
