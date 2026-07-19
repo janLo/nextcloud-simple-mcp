@@ -14,7 +14,10 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install uv and Python
-        uses: astral-sh/setup-uv@v8
+        # astral-sh/setup-uv has no floating "v8" major tag (only exact
+        # v8.x.x releases exist, confirmed via the GitHub API) — pin the
+        # exact version rather than a nonexistent floating tag.
+        uses: astral-sh/setup-uv@v8.3.2
         with:
           python-version: "3.12"
           enable-cache: true
