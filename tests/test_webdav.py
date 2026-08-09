@@ -31,7 +31,11 @@ SEARCH_RESPONSE = """<?xml version="1.0"?>
   <d:response>
     <d:href>/remote.php/dav/files/jan/Documents/report.pdf</d:href>
     <d:propstat>
-      <d:prop><d:displayname>report.pdf</d:displayname></d:prop>
+      <d:prop>
+        <d:displayname>report.pdf</d:displayname>
+        <d:getcontenttype>application/pdf</d:getcontenttype>
+        <d:getlastmodified>Mon, 03 Aug 2026 10:15:00 GMT</d:getlastmodified>
+      </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
   </d:response>
@@ -95,7 +99,7 @@ def test_stat_not_found_raises_file_not_found(monkeypatch):
 # -- resolve_fileids() ---------------------------------------------------------- #
 
 
-def test_resolve_fileids_returns_path_for_found_fileid(monkeypatch):
+def test_resolve_fileids_returns_path_mime_modified_for_found_fileid(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "SEARCH"
         assert request.url.path == "/remote.php/dav/"
@@ -105,7 +109,13 @@ def test_resolve_fileids_returns_path_for_found_fileid(monkeypatch):
 
     _patch_raw_httpx(monkeypatch, handler)
     result = webdav.resolve_fileids(CTX, [456])
-    assert result == {456: "Documents/report.pdf"}
+    assert result == {
+        456: {
+            "path": "Documents/report.pdf",
+            "mime": "application/pdf",
+            "modified": "2026-08-03T10:15:00+00:00",
+        }
+    }
 
 
 def test_resolve_fileids_omits_missing_fileids(monkeypatch):
@@ -125,7 +135,8 @@ def test_resolve_fileids_handles_partial_results(monkeypatch):
 
     _patch_raw_httpx(monkeypatch, handler)
     result = webdav.resolve_fileids(CTX, [456, 999])
-    assert result == {456: "Documents/report.pdf"}
+    assert result.keys() == {456}
+    assert result[456]["path"] == "Documents/report.pdf"
 
 
 # -- read_bytes() --------------------------------------------------------------- #

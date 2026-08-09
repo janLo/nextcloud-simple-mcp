@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import io
 import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 
 import httpx
 from webdav4.client import Client, ResourceNotFound
@@ -179,7 +180,12 @@ def _search_request_body(username: str, fileid: int) -> bytes:
     basicsearch = ET.SubElement(root, f"{{{DAV_NS}}}basicsearch")
     select = ET.SubElement(basicsearch, f"{{{DAV_NS}}}select")
     select_prop = ET.SubElement(select, f"{{{DAV_NS}}}prop")
+    # displayname/getcontenttype/getlastmodified selected in the same
+    # request that resolves the path, so search.py's Bug-2 fix (path +
+    # mime + mtime per hit) costs one DAV round-trip per hit, not two.
     ET.SubElement(select_prop, f"{{{DAV_NS}}}displayname")
+    ET.SubElement(select_prop, f"{{{DAV_NS}}}getcontenttype")
+    ET.SubElement(select_prop, f"{{{DAV_NS}}}getlastmodified")
     from_el = ET.SubElement(basicsearch, f"{{{DAV_NS}}}from")
     scope = ET.SubElement(from_el, f"{{{DAV_NS}}}scope")
     href = ET.SubElement(scope, f"{{{DAV_NS}}}href")
@@ -195,17 +201,18 @@ def _search_request_body(username: str, fileid: int) -> bytes:
     return b'<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(root)
 
 
-def resolve_fileids(ctx: NextcloudUserContext, fileids: list[int]) -> dict[int, str]:
-    """Resolves each Nextcloud fileid to a webdav path via DAV `SEARCH`,
-    scoped to this user's own file tree — so Nextcloud's own per-user ACL
-    gates every result. One request per fileid: the Nextcloud docs example
+def resolve_fileids(ctx: NextcloudUserContext, fileids: list[int]) -> dict[int, dict]:
+    """Resolves each Nextcloud fileid to `{path, mime, modified}` via DAV
+    `SEARCH`, scoped to this user's own file tree — so Nextcloud's own
+    per-user ACL gates every result. One request per fileid: the Nextcloud
+    docs example
     (https://docs.nextcloud.com/server/latest/developer_manual/client_apis/WebDAV/search.html)
     shows a single equality filter, not a documented multi-ID batch
     grammar, so this favors correctness over an unverified round-trip
     optimization. Fileids this user has no access to (or that don't exist)
     are simply absent from the result — not an error, since a search hit
     may reference a file outside this user's WebDAV root."""
-    resolved: dict[int, str] = {}
+    resolved: dict[int, dict] = {}
     search_url = f"{ctx.base_url}/remote.php/dav/"
     with httpx.Client(timeout=20) as client:
         for fileid in fileids:
@@ -216,13 +223,13 @@ def resolve_fileids(ctx: NextcloudUserContext, fileids: list[int]) -> dict[int, 
             if resp.status_code == 404:
                 continue
             resp.raise_for_status()
-            path = _parse_search_response(resp.text, ctx)
-            if path is not None:
-                resolved[fileid] = path
+            entry = _parse_search_response(resp.text, ctx)
+            if entry is not None:
+                resolved[fileid] = entry
     return resolved
 
 
-def _parse_search_response(xml_text: str, ctx: NextcloudUserContext) -> str | None:
+def _parse_search_response(xml_text: str, ctx: NextcloudUserContext) -> dict | None:
     root = ET.fromstring(xml_text)
     response = root.find(f"{{{DAV_NS}}}response")
     if response is None:
@@ -230,4 +237,15 @@ def _parse_search_response(xml_text: str, ctx: NextcloudUserContext) -> str | No
     href_el = response.find(f"{{{DAV_NS}}}href")
     if href_el is None or not href_el.text:
         return None
-    return _relative_path(href_el.text, ctx)
+    prop = response.find(f".//{{{DAV_NS}}}prop")
+
+    def _text(tag: str) -> str | None:
+        el = prop.find(f"{{{DAV_NS}}}{tag}") if prop is not None else None
+        return el.text if el is not None else None
+
+    modified = _text("getlastmodified")
+    return {
+        "path": _relative_path(href_el.text, ctx),
+        "mime": _text("getcontenttype"),
+        "modified": parsedate_to_datetime(modified).isoformat() if modified else None,
+    }
