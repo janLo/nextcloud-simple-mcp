@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import io
 from dataclasses import asdict
+from typing import TYPE_CHECKING
 
 import anyio
 
@@ -26,8 +27,16 @@ from .. import extract
 from . import webdav
 from .context import NextcloudUserContext
 
+if TYPE_CHECKING:
+    from ..session.store import Store
+
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
 EXTRACT_TIMEOUT_SECONDS = 30
+
+# Extraction cache guardrails (brief §7's "size cap and a TTL, both
+# configurable" — hardcoded for now, same as the guardrails above).
+EXTRACT_CACHE_TTL_SECONDS = 30 * 86400
+EXTRACT_CACHE_SIZE_CAP_BYTES = 200 * 1024 * 1024
 
 # Tier-3 rendering guardrails. A page image costs roughly 1.5-2k tokens, so
 # these exist to keep a single render_page call bounded even before a later
@@ -49,17 +58,51 @@ class FileTooLarge(RuntimeError):
         super().__init__(f"{path} is {size} bytes, exceeding the {limit}-byte extraction limit")
 
 
+def _result_to_cache(result: extract.ExtractResult) -> dict:
+    return asdict(result)
+
+
+def _result_from_cache(data: dict) -> extract.ExtractResult:
+    return extract.ExtractResult(
+        mime=data["mime"],
+        text=data.get("text"),
+        pages=data.get("pages"),
+        pages_info=[extract.PageInfo(**p) for p in data.get("pages_info", [])],
+        error=data.get("error"),
+        metadata=data.get("metadata", {}),
+        page_texts=data.get("page_texts", []),
+    )
+
+
 async def _fetch_and_extract(
-    ctx: NextcloudUserContext, path: str,
+    ctx: NextcloudUserContext, path: str, store: "Store | None" = None,
 ) -> tuple[dict, extract.ExtractResult]:
     info = await anyio.to_thread.run_sync(webdav.stat, ctx, path)
     if info["content_length"] is not None and info["content_length"] > MAX_FILE_SIZE_BYTES:
         raise FileTooLarge(path, info["content_length"], MAX_FILE_SIZE_BYTES)
+
+    # Cache lookups are keyed on fileid/etag resolved just now via this
+    # request's own authenticated ctx (webdav.stat, above) — so Nextcloud's
+    # own per-user ACL already gated the fileid before it's ever used as a
+    # cache key. Nothing here accepts a caller-supplied fileid directly.
+    cacheable = store is not None and info["fileid"] is not None and info["etag"] is not None
+    if cacheable:
+        cached = await store.get_extract_cache(ctx.base_url, info["fileid"], info["etag"])
+        if cached is not None:
+            return info, _result_from_cache(cached)
+
     with anyio.fail_after(EXTRACT_TIMEOUT_SECONDS):
         data = await anyio.to_thread.run_sync(webdav.read_bytes, ctx, path)
         result = await anyio.to_thread.run_sync(
             extract.extract_text, data, info["content_type"] or "", path
         )
+
+    if cacheable:
+        await store.save_extract_cache(
+            ctx.base_url, info["fileid"], info["etag"], _result_to_cache(result)
+        )
+        await store.cleanup_extract_cache(EXTRACT_CACHE_TTL_SECONDS, EXTRACT_CACHE_SIZE_CAP_BYTES)
+
     return info, result
 
 
@@ -80,8 +123,9 @@ async def read_document(
     path: str,
     page_range: str | None = None,
     max_chars: int = 50_000,
+    store: "Store | None" = None,
 ) -> dict:
-    info, result = await _fetch_and_extract(ctx, path)
+    info, result = await _fetch_and_extract(ctx, path, store)
     if result.error:
         return {
             "path": path,
@@ -125,11 +169,12 @@ async def read_document(
 
 async def find_in_document(
     ctx: NextcloudUserContext, path: str, query: str, context_chars: int = 500,
+    store: "Store | None" = None,
 ) -> list[dict]:
     """Literal (not regex — untrusted user input) case-insensitive
     substring search per page, so Claude can locate a passage before
     reading the whole document into context."""
-    info, result = await _fetch_and_extract(ctx, path)
+    info, result = await _fetch_and_extract(ctx, path, store)
     if result.error:
         return [{"error": result.error}]
 

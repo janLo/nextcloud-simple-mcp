@@ -1,7 +1,10 @@
 import pytest
+from cryptography.fernet import Fernet
 
 from ncmcp.nextcloud import documents
 from ncmcp.nextcloud.context import NextcloudUserContext
+from ncmcp.session.encryption import TokenCipher
+from ncmcp.session.store import Store
 
 CTX = NextcloudUserContext(
     base_url="https://cloud.example.com", username="jan", access_token="tok123"
@@ -14,6 +17,11 @@ TEXT_STAT = {"content_type": "text/plain", "content_length": 20, "etag": '"e2"',
 def _patch(monkeypatch, stat_result, file_bytes):
     monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: stat_result)
     monkeypatch.setattr(documents.webdav, "read_bytes", lambda ctx, path: file_bytes)
+
+
+@pytest.fixture
+def store(tmp_path):
+    return Store(tmp_path / "test.sqlite", TokenCipher(Fernet.generate_key().decode()))
 
 
 # -- read_document -------------------------------------------------------------- #
@@ -151,3 +159,82 @@ async def test_extract_document_tables_oversized_file_raises(monkeypatch):
     monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: oversized_stat)
     with pytest.raises(documents.FileTooLarge):
         await documents.extract_document_tables(CTX, "huge.pdf")
+
+
+# -- extraction cache ------------------------------------------------------------- #
+
+
+async def test_read_document_cache_hit_skips_read_bytes(monkeypatch, store):
+    read_bytes_calls = 0
+
+    def counting_read_bytes(ctx, path):
+        nonlocal read_bytes_calls
+        read_bytes_calls += 1
+        return "hello world".encode()
+
+    monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: TEXT_STAT)
+    monkeypatch.setattr(documents.webdav, "read_bytes", counting_read_bytes)
+
+    first = await documents.read_document(CTX, "notes.txt", store=store)
+    second = await documents.read_document(CTX, "notes.txt", store=store)
+
+    assert first["text"] == second["text"] == "hello world"
+    assert read_bytes_calls == 1  # second call was served from cache
+
+
+async def test_read_document_cache_miss_when_etag_changes(monkeypatch, store):
+    read_bytes_calls = 0
+    current_stat = dict(TEXT_STAT)
+
+    def counting_read_bytes(ctx, path):
+        nonlocal read_bytes_calls
+        read_bytes_calls += 1
+        return b"content"
+
+    monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: current_stat)
+    monkeypatch.setattr(documents.webdav, "read_bytes", counting_read_bytes)
+
+    await documents.read_document(CTX, "notes.txt", store=store)
+    current_stat["etag"] = '"different-etag"'
+    await documents.read_document(CTX, "notes.txt", store=store)
+
+    assert read_bytes_calls == 2  # etag changed, so the old cache entry doesn't apply
+
+
+async def test_read_document_cache_hit_still_calls_stat(monkeypatch, store):
+    """Security invariant: a cache hit must never skip the per-request stat()
+    call, because that's what re-derives the fileid/etag under this
+    request's own authenticated ctx — Nextcloud's ACL check. There is no
+    code path that accepts a caller-supplied fileid as a trusted cache key."""
+    stat_calls = 0
+
+    def counting_stat(ctx, path):
+        nonlocal stat_calls
+        stat_calls += 1
+        return TEXT_STAT
+
+    monkeypatch.setattr(documents.webdav, "stat", counting_stat)
+    monkeypatch.setattr(documents.webdav, "read_bytes", lambda ctx, path: b"hello")
+
+    await documents.read_document(CTX, "notes.txt", store=store)
+    await documents.read_document(CTX, "notes.txt", store=store)
+
+    assert stat_calls == 2  # every call re-derives fileid/etag, cached or not
+
+
+async def test_read_document_without_store_never_caches(monkeypatch, store):
+    read_bytes_calls = 0
+
+    def counting_read_bytes(ctx, path):
+        nonlocal read_bytes_calls
+        read_bytes_calls += 1
+        return b"hello"
+
+    monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: TEXT_STAT)
+    monkeypatch.setattr(documents.webdav, "read_bytes", counting_read_bytes)
+
+    await documents.read_document(CTX, "notes.txt")  # no store passed
+    await documents.read_document(CTX, "notes.txt")
+
+    assert read_bytes_calls == 2
+    assert await store.get_extract_cache(CTX.base_url, TEXT_STAT["fileid"], TEXT_STAT["etag"]) is None

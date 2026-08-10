@@ -146,7 +146,7 @@ def _loopback_handoff_page(redirect_url: str) -> str:
 </body></html>"""
 
 
-register_tools(mcp, cfg.nextcloud_base_url)
+register_tools(mcp, cfg.nextcloud_base_url, store)
 
 # SafeAccessLogMiddleware, not uvicorn's default access log (disabled in
 # __main__.py) — the default one includes the full query string, which for

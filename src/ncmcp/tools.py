@@ -9,7 +9,10 @@ async too, but does its own `anyio.to_thread.run_sync` offloading internally
 rather than at this layer — it interleaves several sync/blocking steps (stat,
 read_bytes, extraction) with orchestration logic that doesn't belong in
 tools.py, which stays a thin wiring layer with no business logic of its own
-everywhere else.
+everywhere else. `store` (the same SQLite `Store` the OAuth façade uses) is
+passed straight through to read_file/find_in_document so documents.py can
+cache extracted text — optional (defaults to None, meaning "no caching")
+so tests can call these tools without standing up a Store.
 
 Registration is a function (not module-level `@mcp.tool()` decorators) so the
 base URL is captured once via closure rather than threaded through every call
@@ -19,6 +22,7 @@ or read from a global at call time.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 import anyio
 from mcp.server.fastmcp import FastMCP
@@ -31,8 +35,11 @@ from .nextcloud import search as search_client
 from .nextcloud import webdav
 from .nextcloud.context import current_user
 
+if TYPE_CHECKING:
+    from .session.store import Store
 
-def register_tools(mcp: FastMCP, base_url: str) -> None:
+
+def register_tools(mcp: FastMCP, base_url: str, store: "Store | None" = None) -> None:
     def ctx():
         return current_user(base_url)
 
@@ -53,7 +60,7 @@ def register_tools(mcp: FastMCP, base_url: str) -> None:
         `has_table_structure` — a low density or a needed table layout on a
         page means: call `extract_tables` for that page, or `render_page`
         as a last resort if the text layer itself looks broken."""
-        return await documents.read_document(ctx(), path, page_range, max_chars)
+        return await documents.read_document(ctx(), path, page_range, max_chars, store)
 
     @mcp.tool()
     async def find_in_document(path: str, query: str, context_chars: int = 500) -> list[dict]:
@@ -61,7 +68,7 @@ def register_tools(mcp: FastMCP, base_url: str) -> None:
         whole thing into context. Returns each match's page number and
         surrounding text, so you can then call read_file with a narrow
         page_range."""
-        return await documents.find_in_document(ctx(), path, query, context_chars)
+        return await documents.find_in_document(ctx(), path, query, context_chars, store)
 
     @mcp.tool()
     async def extract_tables(path: str, pages: list[int] | None = None) -> list[dict]:

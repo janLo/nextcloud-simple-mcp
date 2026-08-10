@@ -1,9 +1,13 @@
-"""SQLite-backed storage for the OAuth façade.
+"""SQLite-backed storage for the OAuth façade, plus the document extraction
+cache added for document reading.
 
 Holds: DCR-registered downstream (Claude) clients, short-lived pending state
 while we bounce through Nextcloud's own login, and our own minted
 authorization codes / access tokens / refresh tokens — each carrying the
 associated Nextcloud tokens + username needed to act as that user later.
+Also holds extracted document text, keyed by (base_url, fileid, etag) — see
+the "document extraction cache" section below for why it lives here rather
+than a separate store.
 
 The Nextcloud tokens (`nc_access_token`/`nc_refresh_token` — full account
 access) and each DCR client's `client_secret` are encrypted at rest via
@@ -110,6 +114,17 @@ class Store:
                 nc_refresh_token TEXT NOT NULL,
                 nc_token_expires_at REAL NOT NULL,
                 created_at  INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS extract_cache (
+                base_url    TEXT NOT NULL,
+                fileid      INTEGER NOT NULL,
+                etag        TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                size_bytes  INTEGER NOT NULL,
+                created_at  REAL NOT NULL,
+                accessed_at REAL NOT NULL,
+                PRIMARY KEY (base_url, fileid, etag)
             );
             """
         )
@@ -335,6 +350,85 @@ class Store:
     async def delete_refresh_token(self, token: str) -> None:
         """Consume the token so it can't be reused — single-use rotation."""
         await self._run(self._delete_refresh_token, token)
+
+    # -- document extraction cache -------------------------------------------- #
+    # Keyed on (base_url, fileid, etag) rather than the brief's literal
+    # (fileid, etag): NextcloudUserContext.base_url is per-request, not a
+    # fixed constant, and Nextcloud's fileid numbering is only unique within
+    # one instance — the extra column is free defense-in-depth against
+    # cross-instance collisions at zero extra cost, since base_url is
+    # already on hand at every call site. Not encrypted like the OAuth
+    # tables above: extracted document text isn't credential-grade, and the
+    # real access-control invariant is structural, not cryptographic — a
+    # cache row is only ever written or read using a fileid/etag that was
+    # itself just resolved via webdav.stat() under the request's own
+    # authenticated ctx, so Nextcloud's per-user ACL already gated it.
+
+    def _get_extract_cache(self, base_url: str, fileid: int, etag: str) -> dict[str, Any] | None:
+        cur = self._conn.execute(
+            "SELECT result_json FROM extract_cache WHERE base_url = ? AND fileid = ? AND etag = ?",
+            (base_url, fileid, etag),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        self._conn.execute(
+            "UPDATE extract_cache SET accessed_at = ? WHERE base_url = ? AND fileid = ? AND etag = ?",
+            (time.time(), base_url, fileid, etag),
+        )
+        self._conn.commit()
+        return json.loads(row[0])
+
+    async def get_extract_cache(self, base_url: str, fileid: int, etag: str) -> dict[str, Any] | None:
+        return await self._run(self._get_extract_cache, base_url, fileid, etag)
+
+    def _save_extract_cache(self, base_url: str, fileid: int, etag: str, result: dict[str, Any]) -> None:
+        result_json = json.dumps(result)
+        # Sub-second float precision (not int(time.time())) — cache writes
+        # can land in the same wall-clock second under test or light real
+        # traffic, and accessed_at needs a stable ORDER BY for LRU eviction.
+        now = time.time()
+        self._conn.execute(
+            """INSERT OR REPLACE INTO extract_cache
+               (base_url, fileid, etag, result_json, size_bytes, created_at, accessed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (base_url, fileid, etag, result_json, len(result_json), now, now),
+        )
+        self._conn.commit()
+
+    async def save_extract_cache(
+        self, base_url: str, fileid: int, etag: str, result: dict[str, Any]
+    ) -> None:
+        await self._run(self._save_extract_cache, base_url, fileid, etag, result)
+
+    def _cleanup_extract_cache(self, now: float, ttl_seconds: float, size_cap_bytes: int) -> None:
+        self._conn.execute(
+            "DELETE FROM extract_cache WHERE accessed_at < ?", (now - ttl_seconds,)
+        )
+        total = self._conn.execute(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM extract_cache"
+        ).fetchone()[0]
+        if total > size_cap_bytes:
+            # Evict least-recently-accessed rows first until back under cap.
+            rows = self._conn.execute(
+                "SELECT base_url, fileid, etag, size_bytes FROM extract_cache ORDER BY accessed_at ASC"
+            ).fetchall()
+            for base_url, fileid, etag, size in rows:
+                if total <= size_cap_bytes:
+                    break
+                self._conn.execute(
+                    "DELETE FROM extract_cache WHERE base_url = ? AND fileid = ? AND etag = ?",
+                    (base_url, fileid, etag),
+                )
+                total -= size
+        self._conn.commit()
+
+    async def cleanup_extract_cache(self, ttl_seconds: float, size_cap_bytes: int) -> None:
+        """Opportunistic, not a background scheduler — called from
+        documents.py right after each cache write, matching this store's
+        existing cleanup_expired philosophy without touching the OAuth-flow
+        call site that triggers that one."""
+        await self._run(self._cleanup_extract_cache, time.time(), ttl_seconds, size_cap_bytes)
 
     # -- hygiene: opportunistic cleanup of stale rows ------------------------ #
 

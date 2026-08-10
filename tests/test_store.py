@@ -201,3 +201,64 @@ async def test_cleanup_expired_removes_stale_rows_only(store):
     assert await store.get_client("stale-orphan-client") is None
     assert await store.get_client("stale-active-client") is not None
     assert await store.get_client("fresh-orphan-client") is not None
+
+
+# -- document extraction cache --------------------------------------------------- #
+
+
+async def test_extract_cache_roundtrip(store):
+    result = {"mime": "application/pdf", "text": "hello", "pages": 1}
+    await store.save_extract_cache("https://cloud.example.com", 42, '"etag1"', result)
+    got = await store.get_extract_cache("https://cloud.example.com", 42, '"etag1"')
+    assert got == result
+    assert await store.get_extract_cache("https://cloud.example.com", 42, '"other-etag"') is None
+    assert await store.get_extract_cache("https://cloud.example.com", 999, '"etag1"') is None
+
+
+async def test_extract_cache_isolated_across_base_urls_with_identical_fileid_etag(store):
+    """Same numeric fileid/etag can legitimately arise on two different
+    Nextcloud instances — the cache must not let one leak into the other's
+    lookup, even though sqlite has no per-user concept of its own here."""
+    result_a = {"mime": "text/plain", "text": "alice's server content"}
+    result_b = {"mime": "text/plain", "text": "bob's other server content"}
+    await store.save_extract_cache("https://alice.example.com", 1, '"e"', result_a)
+    await store.save_extract_cache("https://bob.example.com", 1, '"e"', result_b)
+
+    assert await store.get_extract_cache("https://alice.example.com", 1, '"e"') == result_a
+    assert await store.get_extract_cache("https://bob.example.com", 1, '"e"') == result_b
+
+
+async def test_extract_cache_ttl_eviction(store):
+    await store.save_extract_cache("https://cloud.example.com", 1, '"e"', {"text": "x"})
+    await store._run(
+        store._conn.execute,
+        "UPDATE extract_cache SET accessed_at = ? WHERE fileid = ?",
+        (int(time.time() - 1000), 1),
+    )
+    await store._run(store._conn.commit)
+
+    await store.cleanup_extract_cache(ttl_seconds=100, size_cap_bytes=10**9)
+    assert await store.get_extract_cache("https://cloud.example.com", 1, '"e"') is None
+
+
+async def test_extract_cache_ttl_keeps_recently_accessed_rows(store):
+    await store.save_extract_cache("https://cloud.example.com", 1, '"e"', {"text": "x"})
+    await store.cleanup_extract_cache(ttl_seconds=100, size_cap_bytes=10**9)
+    assert await store.get_extract_cache("https://cloud.example.com", 1, '"e"') is not None
+
+
+async def test_extract_cache_size_cap_evicts_least_recently_accessed(store):
+    big_text = "x" * 1000
+    await store.save_extract_cache("https://cloud.example.com", 1, '"e1"', {"text": big_text})
+    await store.save_extract_cache("https://cloud.example.com", 2, '"e2"', {"text": big_text})
+    # fileid=1 accessed again, so it's more recently accessed than fileid=2.
+    await store.get_extract_cache("https://cloud.example.com", 1, '"e1"')
+
+    total = (await store._run(
+        lambda: store._conn.execute("SELECT SUM(size_bytes) FROM extract_cache").fetchone()
+    ))[0]
+
+    await store.cleanup_extract_cache(ttl_seconds=10**9, size_cap_bytes=total - 1)
+
+    assert await store.get_extract_cache("https://cloud.example.com", 2, '"e2"') is None
+    assert await store.get_extract_cache("https://cloud.example.com", 1, '"e1"') is not None
