@@ -24,14 +24,35 @@ has.
 
 ## What it exposes
 
-19 tools, executing as your authenticated Nextcloud identity:
+22 tools, executing as your authenticated Nextcloud identity:
 
 | Area | Tools |
 |---|---|
 | Files (WebDAV) | `list_files`, `read_file`, `write_file`, `delete_file`, `create_folder`, `move_file`, `copy_file` |
+| Documents | `find_in_document`, `extract_tables`, `render_page` — see [Reading documents](#reading-documents) below |
 | Calendar (CalDAV) | `list_calendars`, `list_events`, `get_event`, `create_event`, `update_event`, `delete_event` |
 | Notes | `list_notes`, `get_note`, `create_note`, `update_note`, `delete_note` |
-| Search | `search_content` — server-side, backed by your instance's fulltextsearch/Elasticsearch install |
+| Search | `search_content` — server-side, backed by your instance's fulltextsearch/Elasticsearch install; results carry a `path`/`fileid` so they chain directly into `read_file` |
+
+### Reading documents
+
+`read_file` extracts real text from PDFs, Office documents (`.docx`/`.xlsx`/`.pptx`/`.odt`)
+and plain text — never raw binary or mojibake. For multi-page documents, `page_range` (e.g.
+`"1-12"`) limits extraction to those pages, and each page's result reports a `text_density` /
+`has_table_structure` diagnostic so Claude can decide when to escalate:
+
+- **`find_in_document`** locates a phrase across a whole document without pulling all of it
+  into context — use this before `read_file` on anything long.
+- **`extract_tables`** re-extracts a PDF page with `pdfplumber`'s layout analysis instead of
+  linear text — for pages where OCR read the prose fine but scrambled a table's reading order.
+- **`render_page`** rasterizes PDF pages to images — the last resort when the text layer
+  itself looks broken (a scanned page with no OCR, or a very low `text_density`) and there's
+  no OCR available on this Nextcloud instance to fall back on. Costs far more tokens than
+  text, capped at 5 pages per call by default; never called automatically.
+
+Extracted text is cached (keyed by file id + etag, invalidated when the file changes) so
+re-reading an unchanged document doesn't re-run extraction. See
+[Environment variables](#environment-variables) for the size/timeout/cache guardrails.
 
 Contacts (CardDAV) and Mail are deliberately out of scope for now — see the project plan if
 you're picking this back up to add them.
@@ -139,6 +160,11 @@ nothing to pre-register on the Claude side beyond the connector URL above.
 | `NCMCP_DEV_REDIRECT_URIS` | no | Extra redirect URIs DCR may register, comma-separated — only for local test scripts, leave empty in production |
 | `NCMCP_HOST` / `NCMCP_PORT` | no | Bind address inside the container; defaults `0.0.0.0:8000`, matches the Compose port mapping |
 | `NCMCP_LOG_LEVEL` | no | `info` by default |
+| `NCMCP_MAX_EXTRACT_FILE_SIZE_MB` | no | Largest file the document-reading tools will download/extract; default 50 |
+| `NCMCP_EXTRACT_TIMEOUT_SECONDS` | no | Time limit for a single extraction; default 30 |
+| `NCMCP_MAX_RENDER_PAGES` | no | Most pages `render_page` will rasterize in one call; default 5 |
+| `NCMCP_EXTRACT_CACHE_TTL_DAYS` | no | How long cached extracted text is kept; default 30 |
+| `NCMCP_EXTRACT_CACHE_SIZE_CAP_MB` | no | Extraction cache size before least-recently-used entries are evicted; default 200 |
 
 ## Security
 
