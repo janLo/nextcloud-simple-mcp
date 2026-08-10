@@ -17,6 +17,7 @@ enforced limits.
 
 from __future__ import annotations
 
+import io
 from dataclasses import asdict
 
 import anyio
@@ -27,6 +28,17 @@ from .context import NextcloudUserContext
 
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
 EXTRACT_TIMEOUT_SECONDS = 30
+
+# Tier-3 rendering guardrails. A page image costs roughly 1.5-2k tokens, so
+# these exist to keep a single render_page call bounded even before a later
+# phase makes them configurable — capping page count and DPI keeps the
+# *request* cheap, capping total bytes keeps the *response* cheap regardless
+# of what a malformed/oversized PDF page renders to.
+MAX_RENDER_PAGES = 5
+MIN_RENDER_DPI = 72
+MAX_RENDER_DPI = 200
+RENDER_MAX_LONG_EDGE_PX = 1500
+RENDER_MAX_TOTAL_BYTES = 10 * 1024 * 1024
 
 
 class FileTooLarge(RuntimeError):
@@ -149,3 +161,67 @@ async def extract_document_tables(
         return await anyio.to_thread.run_sync(
             extract.extract_tables, data, info["content_type"] or "", pages
         )
+
+
+def _render_pages_sync(data: bytes, pages: list[int], dpi: int) -> dict:
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(io.BytesIO(data))
+    total_pages = len(pdf)
+
+    images: list[dict] = []
+    total_bytes = 0
+    byte_capped = False
+    for page_num in pages:
+        if page_num < 1 or page_num > total_pages:
+            continue
+        page = pdf[page_num - 1]
+        bitmap = page.render(scale=dpi / 72)
+        pil_image = bitmap.to_pil()
+        pil_image.thumbnail((RENDER_MAX_LONG_EDGE_PX, RENDER_MAX_LONG_EDGE_PX))
+        buf = io.BytesIO()
+        pil_image.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        if total_bytes + len(png_bytes) > RENDER_MAX_TOTAL_BYTES:
+            byte_capped = True
+            break
+        images.append({"page": page_num, "data": png_bytes})
+        total_bytes += len(png_bytes)
+
+    return {"images": images, "pages": total_pages, "byte_capped": byte_capped}
+
+
+async def render_document_pages(
+    ctx: NextcloudUserContext, path: str, pages: list[int], dpi: int = 150,
+) -> dict:
+    """Tier 3: rasterize PDF pages to PNG images — the explicit,
+    never-automatic escape hatch for when text extraction looks broken
+    (very low text_density, or a no-text-layer error) and there's no OCR
+    on this Nextcloud instance to fall back on. A page image costs roughly
+    1.5-2k tokens, so page count, DPI and total response bytes are all
+    capped here rather than left to the caller."""
+    info = await anyio.to_thread.run_sync(webdav.stat, ctx, path)
+    if info["content_length"] is not None and info["content_length"] > MAX_FILE_SIZE_BYTES:
+        raise FileTooLarge(path, info["content_length"], MAX_FILE_SIZE_BYTES)
+    if info["content_type"] != "application/pdf":
+        return {
+            "images": [], "requested_pages": len(pages), "truncated": False,
+            "error": f"render_page only supports PDFs, got {info['content_type']!r}",
+        }
+
+    capped_pages = pages[:MAX_RENDER_PAGES]
+    clamped_dpi = max(MIN_RENDER_DPI, min(dpi, MAX_RENDER_DPI))
+
+    with anyio.fail_after(EXTRACT_TIMEOUT_SECONDS):
+        data = await anyio.to_thread.run_sync(webdav.read_bytes, ctx, path)
+        rendered = await anyio.to_thread.run_sync(
+            _render_pages_sync, data, capped_pages, clamped_dpi
+        )
+
+    truncated = rendered["byte_capped"] or len(capped_pages) < len(pages)
+    return {
+        "images": rendered["images"],
+        "requested_pages": len(pages),
+        "truncated": truncated,
+        "error": None,
+    }

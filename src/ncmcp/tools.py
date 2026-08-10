@@ -4,11 +4,12 @@ the authenticated request's Nextcloud user (see nextcloud/context.py).
 `webdav.py` is sync (wraps a blocking `httpx.Client`), so its tools run it via
 `anyio.to_thread.run_sync` to avoid blocking the event loop for every other
 in-flight request. `calendar.py`/`notes.py`/`search.py` are natively async.
-`documents.py` (read_file/find_in_document/extract_tables) is async too, but
-does its own `anyio.to_thread.run_sync` offloading internally rather than at
-this layer — it interleaves several sync/blocking steps (stat, read_bytes,
-extraction) with orchestration logic that doesn't belong in tools.py, which
-stays a thin wiring layer with no business logic of its own everywhere else.
+`documents.py` (read_file/find_in_document/extract_tables/render_page) is
+async too, but does its own `anyio.to_thread.run_sync` offloading internally
+rather than at this layer — it interleaves several sync/blocking steps (stat,
+read_bytes, extraction) with orchestration logic that doesn't belong in
+tools.py, which stays a thin wiring layer with no business logic of its own
+everywhere else.
 
 Registration is a function (not module-level `@mcp.tool()` decorators) so the
 base URL is captured once via closure rather than threaded through every call
@@ -21,6 +22,7 @@ from datetime import datetime
 
 import anyio
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.utilities.types import Image
 
 from .nextcloud import calendar as cal
 from .nextcloud import documents
@@ -68,6 +70,26 @@ def register_tools(mcp: FastMCP, base_url: str) -> None:
         common case where OCR read the surrounding prose fine but scrambled
         a table's reading order."""
         return await documents.extract_document_tables(ctx(), path, pages)
+
+    @mcp.tool()
+    async def render_page(path: str, pages: list[int], dpi: int = 150) -> list:
+        """Render PDF pages as images — the last resort when read_file's
+        text extraction looks broken (very low text_density, or a
+        no-text-layer error) and there's no OCR available on this Nextcloud
+        instance. Costs far more tokens than text (roughly 1.5-2k per
+        page): never call this automatically, only when text extraction has
+        already shown clear signs of failure. Capped at 5 pages per call;
+        use dpi=200 for small print, the 150 default otherwise."""
+        result = await documents.render_document_pages(ctx(), path, pages, dpi)
+        if result["error"]:
+            return [result["error"]]
+        blocks: list = [Image(data=img["data"], format="png") for img in result["images"]]
+        if result["truncated"]:
+            blocks.append(
+                f"Rendered {len(result['images'])} of {result['requested_pages']} "
+                "requested pages; response size or page-count cap reached."
+            )
+        return blocks
 
     @mcp.tool()
     async def write_file(path: str, content: str) -> str:

@@ -6,7 +6,7 @@ EXPECTED_TOOLS = {
     # Files
     "list_files", "read_file", "write_file", "delete_file",
     "create_folder", "move_file", "copy_file",
-    "find_in_document", "extract_tables",
+    "find_in_document", "extract_tables", "render_page",
     # Calendar
     "list_calendars", "list_events", "get_event",
     "create_event", "update_event", "delete_event",
