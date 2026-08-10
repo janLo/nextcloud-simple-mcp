@@ -9,16 +9,19 @@ logic (guardrails, page slicing) that doesn't belong in the sync `webdav.py`
 or in `tools.py`, which stays a thin `@mcp.tool()` wiring layer with no
 business logic of its own elsewhere in the codebase.
 
-Guardrails (max file size, extraction timeout) are hardcoded constants for
-now — never unguarded, even before a later phase makes them env-configurable
-(brief §7). At that point these become the *defaults* rather than the only
-enforced limits.
+Guardrails (max file size, extraction timeout, render page cap, cache TTL
+and size cap) are env-configurable (`Config`, brief §7) but every function
+here takes them as an explicit `Guardrails` dataclass rather than reaching
+for `Config` itself — this module doesn't otherwise know about `Config`,
+and a plain dataclass keeps it that way. `DEFAULT_GUARDRAILS` (matching
+this module's original hardcoded constants) is the default, so existing
+callers/tests that don't pass one are unaffected.
 """
 
 from __future__ import annotations
 
 import io
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 import anyio
@@ -32,22 +35,29 @@ if TYPE_CHECKING:
 
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
 EXTRACT_TIMEOUT_SECONDS = 30
-
-# Extraction cache guardrails (brief §7's "size cap and a TTL, both
-# configurable" — hardcoded for now, same as the guardrails above).
 EXTRACT_CACHE_TTL_SECONDS = 30 * 86400
 EXTRACT_CACHE_SIZE_CAP_BYTES = 200 * 1024 * 1024
 
-# Tier-3 rendering guardrails. A page image costs roughly 1.5-2k tokens, so
-# these exist to keep a single render_page call bounded even before a later
-# phase makes them configurable — capping page count and DPI keeps the
-# *request* cheap, capping total bytes keeps the *response* cheap regardless
-# of what a malformed/oversized PDF page renders to.
-MAX_RENDER_PAGES = 5
+# Tier-3 rendering guardrails not covered by Config (brief §7 only asks for
+# "max pages per render call" to be configurable). A page image costs
+# roughly 1.5-2k tokens: DPI bounds keep the *request* cheap, the byte cap
+# keeps the *response* cheap regardless of what an oversized page renders to.
 MIN_RENDER_DPI = 72
 MAX_RENDER_DPI = 200
 RENDER_MAX_LONG_EDGE_PX = 1500
 RENDER_MAX_TOTAL_BYTES = 10 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class Guardrails:
+    max_file_size_bytes: int = MAX_FILE_SIZE_BYTES
+    timeout_seconds: float = EXTRACT_TIMEOUT_SECONDS
+    max_render_pages: int = 5
+    cache_ttl_seconds: float = EXTRACT_CACHE_TTL_SECONDS
+    cache_size_cap_bytes: int = EXTRACT_CACHE_SIZE_CAP_BYTES
+
+
+DEFAULT_GUARDRAILS = Guardrails()
 
 
 class FileTooLarge(RuntimeError):
@@ -76,10 +86,11 @@ def _result_from_cache(data: dict) -> extract.ExtractResult:
 
 async def _fetch_and_extract(
     ctx: NextcloudUserContext, path: str, store: "Store | None" = None,
+    guardrails: Guardrails = DEFAULT_GUARDRAILS,
 ) -> tuple[dict, extract.ExtractResult]:
     info = await anyio.to_thread.run_sync(webdav.stat, ctx, path)
-    if info["content_length"] is not None and info["content_length"] > MAX_FILE_SIZE_BYTES:
-        raise FileTooLarge(path, info["content_length"], MAX_FILE_SIZE_BYTES)
+    if info["content_length"] is not None and info["content_length"] > guardrails.max_file_size_bytes:
+        raise FileTooLarge(path, info["content_length"], guardrails.max_file_size_bytes)
 
     # Cache lookups are keyed on fileid/etag resolved just now via this
     # request's own authenticated ctx (webdav.stat, above) — so Nextcloud's
@@ -91,7 +102,7 @@ async def _fetch_and_extract(
         if cached is not None:
             return info, _result_from_cache(cached)
 
-    with anyio.fail_after(EXTRACT_TIMEOUT_SECONDS):
+    with anyio.fail_after(guardrails.timeout_seconds):
         data = await anyio.to_thread.run_sync(webdav.read_bytes, ctx, path)
         result = await anyio.to_thread.run_sync(
             extract.extract_text, data, info["content_type"] or "", path
@@ -101,7 +112,7 @@ async def _fetch_and_extract(
         await store.save_extract_cache(
             ctx.base_url, info["fileid"], info["etag"], _result_to_cache(result)
         )
-        await store.cleanup_extract_cache(EXTRACT_CACHE_TTL_SECONDS, EXTRACT_CACHE_SIZE_CAP_BYTES)
+        await store.cleanup_extract_cache(guardrails.cache_ttl_seconds, guardrails.cache_size_cap_bytes)
 
     return info, result
 
@@ -124,8 +135,9 @@ async def read_document(
     page_range: str | None = None,
     max_chars: int = 50_000,
     store: "Store | None" = None,
+    guardrails: Guardrails = DEFAULT_GUARDRAILS,
 ) -> dict:
-    info, result = await _fetch_and_extract(ctx, path, store)
+    info, result = await _fetch_and_extract(ctx, path, store, guardrails)
     if result.error:
         return {
             "path": path,
@@ -169,12 +181,12 @@ async def read_document(
 
 async def find_in_document(
     ctx: NextcloudUserContext, path: str, query: str, context_chars: int = 500,
-    store: "Store | None" = None,
+    store: "Store | None" = None, guardrails: Guardrails = DEFAULT_GUARDRAILS,
 ) -> list[dict]:
     """Literal (not regex — untrusted user input) case-insensitive
     substring search per page, so Claude can locate a passage before
     reading the whole document into context."""
-    info, result = await _fetch_and_extract(ctx, path, store)
+    info, result = await _fetch_and_extract(ctx, path, store, guardrails)
     if result.error:
         return [{"error": result.error}]
 
@@ -197,11 +209,12 @@ async def find_in_document(
 
 async def extract_document_tables(
     ctx: NextcloudUserContext, path: str, pages: list[int] | None = None,
+    guardrails: Guardrails = DEFAULT_GUARDRAILS,
 ) -> list[dict]:
     info = await anyio.to_thread.run_sync(webdav.stat, ctx, path)
-    if info["content_length"] is not None and info["content_length"] > MAX_FILE_SIZE_BYTES:
-        raise FileTooLarge(path, info["content_length"], MAX_FILE_SIZE_BYTES)
-    with anyio.fail_after(EXTRACT_TIMEOUT_SECONDS):
+    if info["content_length"] is not None and info["content_length"] > guardrails.max_file_size_bytes:
+        raise FileTooLarge(path, info["content_length"], guardrails.max_file_size_bytes)
+    with anyio.fail_after(guardrails.timeout_seconds):
         data = await anyio.to_thread.run_sync(webdav.read_bytes, ctx, path)
         return await anyio.to_thread.run_sync(
             extract.extract_tables, data, info["content_type"] or "", pages
@@ -238,6 +251,7 @@ def _render_pages_sync(data: bytes, pages: list[int], dpi: int) -> dict:
 
 async def render_document_pages(
     ctx: NextcloudUserContext, path: str, pages: list[int], dpi: int = 150,
+    guardrails: Guardrails = DEFAULT_GUARDRAILS,
 ) -> dict:
     """Tier 3: rasterize PDF pages to PNG images — the explicit,
     never-automatic escape hatch for when text extraction looks broken
@@ -246,18 +260,18 @@ async def render_document_pages(
     1.5-2k tokens, so page count, DPI and total response bytes are all
     capped here rather than left to the caller."""
     info = await anyio.to_thread.run_sync(webdav.stat, ctx, path)
-    if info["content_length"] is not None and info["content_length"] > MAX_FILE_SIZE_BYTES:
-        raise FileTooLarge(path, info["content_length"], MAX_FILE_SIZE_BYTES)
+    if info["content_length"] is not None and info["content_length"] > guardrails.max_file_size_bytes:
+        raise FileTooLarge(path, info["content_length"], guardrails.max_file_size_bytes)
     if info["content_type"] != "application/pdf":
         return {
             "images": [], "requested_pages": len(pages), "truncated": False,
             "error": f"render_page only supports PDFs, got {info['content_type']!r}",
         }
 
-    capped_pages = pages[:MAX_RENDER_PAGES]
+    capped_pages = pages[: guardrails.max_render_pages]
     clamped_dpi = max(MIN_RENDER_DPI, min(dpi, MAX_RENDER_DPI))
 
-    with anyio.fail_after(EXTRACT_TIMEOUT_SECONDS):
+    with anyio.fail_after(guardrails.timeout_seconds):
         data = await anyio.to_thread.run_sync(webdav.read_bytes, ctx, path)
         rendered = await anyio.to_thread.run_sync(
             _render_pages_sync, data, capped_pages, clamped_dpi

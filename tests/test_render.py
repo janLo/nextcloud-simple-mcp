@@ -30,9 +30,9 @@ async def test_render_document_pages_returns_png_bytes(monkeypatch):
 
 async def test_render_document_pages_caps_page_count(monkeypatch):
     _patch(monkeypatch)
-    many_pages = list(range(1, documents.MAX_RENDER_PAGES + 5))
+    many_pages = list(range(1, documents.DEFAULT_GUARDRAILS.max_render_pages + 5))
     result = await documents.render_document_pages(CTX, "doc.pdf", many_pages)
-    assert len(result["images"]) <= documents.MAX_RENDER_PAGES
+    assert len(result["images"]) <= documents.DEFAULT_GUARDRAILS.max_render_pages
     assert result["truncated"] is True
 
 

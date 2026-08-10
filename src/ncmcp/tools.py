@@ -12,7 +12,9 @@ tools.py, which stays a thin wiring layer with no business logic of its own
 everywhere else. `store` (the same SQLite `Store` the OAuth façade uses) is
 passed straight through to read_file/find_in_document so documents.py can
 cache extracted text — optional (defaults to None, meaning "no caching")
-so tests can call these tools without standing up a Store.
+so tests can call these tools without standing up a Store. `cfg` supplies
+the document-reading guardrails (brief §7); also optional, falling back to
+documents.py's own hardcoded `DEFAULT_GUARDRAILS` when omitted.
 
 Registration is a function (not module-level `@mcp.tool()` decorators) so the
 base URL is captured once via closure rather than threaded through every call
@@ -34,14 +36,30 @@ from .nextcloud import notes as notes_client
 from .nextcloud import search as search_client
 from .nextcloud import webdav
 from .nextcloud.context import current_user
+from .nextcloud.documents import DEFAULT_GUARDRAILS, Guardrails
 
 if TYPE_CHECKING:
+    from .config import Config
     from .session.store import Store
 
 
-def register_tools(mcp: FastMCP, base_url: str, store: "Store | None" = None) -> None:
+def register_tools(
+    mcp: FastMCP, base_url: str, store: "Store | None" = None, cfg: "Config | None" = None,
+) -> None:
     def ctx():
         return current_user(base_url)
+
+    guardrails = (
+        Guardrails(
+            max_file_size_bytes=cfg.max_extract_file_size_mb * 1024 * 1024,
+            timeout_seconds=cfg.extract_timeout_seconds,
+            max_render_pages=cfg.max_render_pages,
+            cache_ttl_seconds=cfg.extract_cache_ttl_days * 86400,
+            cache_size_cap_bytes=cfg.extract_cache_size_cap_mb * 1024 * 1024,
+        )
+        if cfg is not None
+        else DEFAULT_GUARDRAILS
+    )
 
     # -- Files (WebDAV) ---------------------------------------------------- #
 
@@ -60,7 +78,7 @@ def register_tools(mcp: FastMCP, base_url: str, store: "Store | None" = None) ->
         `has_table_structure` — a low density or a needed table layout on a
         page means: call `extract_tables` for that page, or `render_page`
         as a last resort if the text layer itself looks broken."""
-        return await documents.read_document(ctx(), path, page_range, max_chars, store)
+        return await documents.read_document(ctx(), path, page_range, max_chars, store, guardrails)
 
     @mcp.tool()
     async def find_in_document(path: str, query: str, context_chars: int = 500) -> list[dict]:
@@ -68,7 +86,7 @@ def register_tools(mcp: FastMCP, base_url: str, store: "Store | None" = None) ->
         whole thing into context. Returns each match's page number and
         surrounding text, so you can then call read_file with a narrow
         page_range."""
-        return await documents.find_in_document(ctx(), path, query, context_chars, store)
+        return await documents.find_in_document(ctx(), path, query, context_chars, store, guardrails)
 
     @mcp.tool()
     async def extract_tables(path: str, pages: list[int] | None = None) -> list[dict]:
@@ -76,7 +94,7 @@ def register_tools(mcp: FastMCP, base_url: str, store: "Store | None" = None) ->
         reported has_table_structure. Far cheaper than render_page for the
         common case where OCR read the surrounding prose fine but scrambled
         a table's reading order."""
-        return await documents.extract_document_tables(ctx(), path, pages)
+        return await documents.extract_document_tables(ctx(), path, pages, guardrails)
 
     @mcp.tool()
     async def render_page(path: str, pages: list[int], dpi: int = 150) -> list:
@@ -87,7 +105,7 @@ def register_tools(mcp: FastMCP, base_url: str, store: "Store | None" = None) ->
         page): never call this automatically, only when text extraction has
         already shown clear signs of failure. Capped at 5 pages per call;
         use dpi=200 for small print, the 150 default otherwise."""
-        result = await documents.render_document_pages(ctx(), path, pages, dpi)
+        result = await documents.render_document_pages(ctx(), path, pages, dpi, guardrails)
         if result["error"]:
             return [result["error"]]
         blocks: list = [Image(data=img["data"], format="png") for img in result["images"]]

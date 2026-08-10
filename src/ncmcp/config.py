@@ -52,6 +52,15 @@ class Config:
     # testing scripts) come from NCMCP_DEV_REDIRECT_URIS, comma-separated.
     allowed_redirect_uris: frozenset[str] = field(default_factory=frozenset)
 
+    # Document-reading guardrails (brief §7). Defaults match the hardcoded
+    # values nextcloud/documents.py shipped with before these existed, so
+    # setting no env vars changes no behavior.
+    max_extract_file_size_mb: int = 50
+    extract_timeout_seconds: int = 30
+    max_render_pages: int = 5
+    extract_cache_ttl_days: int = 30
+    extract_cache_size_cap_mb: int = 200
+
     @property
     def nextcloud_redirect_uri(self) -> str:
         return self.public_base_url.rstrip("/") + NEXTCLOUD_CALLBACK_PATH
@@ -111,4 +120,11 @@ class Config:
             refresh_token_ttl_days=int(os.environ.get("NCMCP_REFRESH_TOKEN_TTL_DAYS", "90")),
             data_dir=Path(os.environ.get("NCMCP_DATA_DIR", "./data")),
             allowed_redirect_uris=frozenset(allowed),
+            max_extract_file_size_mb=int(os.environ.get("NCMCP_MAX_EXTRACT_FILE_SIZE_MB", "50")),
+            extract_timeout_seconds=int(os.environ.get("NCMCP_EXTRACT_TIMEOUT_SECONDS", "30")),
+            max_render_pages=int(os.environ.get("NCMCP_MAX_RENDER_PAGES", "5")),
+            extract_cache_ttl_days=int(os.environ.get("NCMCP_EXTRACT_CACHE_TTL_DAYS", "30")),
+            extract_cache_size_cap_mb=int(
+                os.environ.get("NCMCP_EXTRACT_CACHE_SIZE_CAP_MB", "200")
+            ),
         )

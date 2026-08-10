@@ -238,3 +238,47 @@ async def test_read_document_without_store_never_caches(monkeypatch, store):
 
     assert read_bytes_calls == 2
     assert await store.get_extract_cache(CTX.base_url, TEXT_STAT["fileid"], TEXT_STAT["etag"]) is None
+
+
+# -- configurable guardrails (Phase 7) --------------------------------------------- #
+
+
+async def test_read_document_uses_configured_file_size_limit(monkeypatch):
+    big_stat = {**TEXT_STAT, "content_length": 1000}
+    _patch(monkeypatch, big_stat, b"x" * 1000)
+    tight = documents.Guardrails(max_file_size_bytes=500)
+    with pytest.raises(documents.FileTooLarge):
+        await documents.read_document(CTX, "big.txt", guardrails=tight)
+
+    # Same file is fine under the default (much larger) limit.
+    result = await documents.read_document(CTX, "big.txt")
+    assert result["error"] is None
+
+
+async def test_read_document_uses_configured_timeout(monkeypatch):
+    import time
+
+    def slow_read_bytes(ctx, path):
+        time.sleep(0.2)
+        return b"hello"
+
+    monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: TEXT_STAT)
+    monkeypatch.setattr(documents.webdav, "read_bytes", slow_read_bytes)
+
+    fast_timeout = documents.Guardrails(timeout_seconds=0.01)
+    with pytest.raises(TimeoutError):
+        await documents.read_document(CTX, "slow.txt", guardrails=fast_timeout)
+
+
+async def test_render_document_pages_uses_configured_max_pages(monkeypatch):
+    from pathlib import Path
+
+    pdf_bytes = (Path(__file__).parent / "fixtures" / "text_layer.pdf").read_bytes()
+    stat = {"content_type": "application/pdf", "content_length": len(pdf_bytes), "etag": '"e"', "fileid": 1}
+    monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: stat)
+    monkeypatch.setattr(documents.webdav, "read_bytes", lambda ctx, path: pdf_bytes)
+
+    tight = documents.Guardrails(max_render_pages=1)
+    result = await documents.render_document_pages(CTX, "doc.pdf", [1, 2], guardrails=tight)
+    assert len(result["images"]) == 1
+    assert result["truncated"] is True

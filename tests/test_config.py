@@ -1,4 +1,5 @@
 from dataclasses import replace
+from pathlib import Path
 
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 
@@ -67,3 +68,35 @@ def test_transport_security_accepts_configured_hosts_rejects_others():
     assert mw._validate_origin("https://mcp.example.com") is True
     assert mw._validate_origin("http://127.0.0.1:8000") is True
     assert mw._validate_origin("https://evil.example.com") is False
+
+
+def test_document_guardrail_defaults_match_hardcoded_documents_py_values():
+    from ncmcp.nextcloud import documents
+
+    cfg = _base_config()
+    assert cfg.max_extract_file_size_mb * 1024 * 1024 == documents.MAX_FILE_SIZE_BYTES
+    assert cfg.extract_timeout_seconds == documents.EXTRACT_TIMEOUT_SECONDS
+    assert cfg.max_render_pages == documents.DEFAULT_GUARDRAILS.max_render_pages
+    assert cfg.extract_cache_ttl_days * 86400 == documents.EXTRACT_CACHE_TTL_SECONDS
+    assert cfg.extract_cache_size_cap_mb * 1024 * 1024 == documents.EXTRACT_CACHE_SIZE_CAP_BYTES
+
+
+def test_document_guardrails_read_from_env(monkeypatch):
+    monkeypatch.setenv("NCMCP_MAX_EXTRACT_FILE_SIZE_MB", "10")
+    monkeypatch.setenv("NCMCP_EXTRACT_TIMEOUT_SECONDS", "5")
+    monkeypatch.setenv("NCMCP_MAX_RENDER_PAGES", "2")
+    monkeypatch.setenv("NCMCP_EXTRACT_CACHE_TTL_DAYS", "7")
+    monkeypatch.setenv("NCMCP_EXTRACT_CACHE_SIZE_CAP_MB", "50")
+    monkeypatch.setenv("NEXTCLOUD_BASE_URL", "https://cloud.example.invalid")
+    monkeypatch.setenv("NEXTCLOUD_OAUTH_CLIENT_ID", "cid")
+    monkeypatch.setenv("NEXTCLOUD_OAUTH_CLIENT_SECRET", "csecret")
+    monkeypatch.setenv("NCMCP_ENCRYPTION_KEY", "key")
+    monkeypatch.setenv("NCMCP_DATA_DIR", "/tmp/ncmcp-test-config")
+
+    cfg = Config.from_env()
+    assert cfg.max_extract_file_size_mb == 10
+    assert cfg.extract_timeout_seconds == 5
+    assert cfg.max_render_pages == 2
+    assert cfg.extract_cache_ttl_days == 7
+    assert cfg.extract_cache_size_cap_mb == 50
+    assert cfg.data_dir == Path("/tmp/ncmcp-test-config")
