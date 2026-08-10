@@ -62,6 +62,10 @@ class ExtractResult:
     pages_info: list[PageInfo] = field(default_factory=list)
     error: str | None = None
     metadata: dict = field(default_factory=dict)
+    # Raw per-page text, unmarked, parallel to pages_info — lets callers
+    # (documents.py) slice by page range without re-parsing "[page N]"
+    # markers back out of the joined `text` string.
+    page_texts: list[str] = field(default_factory=list)
 
 
 def _guess_mime(mime: str, filename: str) -> str:
@@ -108,14 +112,17 @@ def _extract_text_bytes(data: bytes, mime: str) -> ExtractResult:
             metadata={"size_bytes": len(data)},
         )
     text = str(match)
-    return ExtractResult(mime=mime, text=text, pages=1, pages_info=[
-        PageInfo(
-            page=1,
-            chars=len(text),
-            text_density=_density(len(text)),
-            has_table_structure=_has_table_structure(text),
-        ),
-    ])
+    return ExtractResult(
+        mime=mime, text=text, pages=1, page_texts=[text],
+        pages_info=[
+            PageInfo(
+                page=1,
+                chars=len(text),
+                text_density=_density(len(text)),
+                has_table_structure=_has_table_structure(text),
+            ),
+        ],
+    )
 
 
 def _extract_pdf(data: bytes) -> ExtractResult:
@@ -132,7 +139,8 @@ def _extract_pdf(data: bytes) -> ExtractResult:
         )
 
     pages_info: list[PageInfo] = []
-    page_texts: list[str] = []
+    raw_page_texts: list[str] = []
+    marked_page_texts: list[str] = []
     total_chars = 0
     for i, page in enumerate(reader.pages, start=1):
         try:
@@ -140,7 +148,8 @@ def _extract_pdf(data: bytes) -> ExtractResult:
         except Exception as e:  # pypdf can raise on malformed page content streams
             page_text = ""
             pages_info.append(PageInfo(page=i, chars=0, text_density="low", has_table_structure=False))
-            page_texts.append(f"[page {i}: extraction failed: {e}]")
+            raw_page_texts.append("")
+            marked_page_texts.append(f"[page {i}: extraction failed: {e}]")
             continue
         total_chars += len(page_text)
         pages_info.append(PageInfo(
@@ -149,7 +158,8 @@ def _extract_pdf(data: bytes) -> ExtractResult:
             text_density=_density(len(page_text)),
             has_table_structure=_has_table_structure(page_text),
         ))
-        page_texts.append(f"[page {i}]\n{page_text}")
+        raw_page_texts.append(page_text)
+        marked_page_texts.append(f"[page {i}]\n{page_text}")
 
     if total_chars == 0:
         return ExtractResult(
@@ -161,9 +171,10 @@ def _extract_pdf(data: bytes) -> ExtractResult:
 
     return ExtractResult(
         mime="application/pdf",
-        text="\n\n".join(page_texts),
+        text="\n\n".join(marked_page_texts),
         pages=len(reader.pages),
         pages_info=pages_info,
+        page_texts=raw_page_texts,
     )
 
 

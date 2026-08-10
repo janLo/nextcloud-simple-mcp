@@ -4,6 +4,11 @@ the authenticated request's Nextcloud user (see nextcloud/context.py).
 `webdav.py` is sync (wraps a blocking `httpx.Client`), so its tools run it via
 `anyio.to_thread.run_sync` to avoid blocking the event loop for every other
 in-flight request. `calendar.py`/`notes.py`/`search.py` are natively async.
+`documents.py` (read_file/find_in_document/extract_tables) is async too, but
+does its own `anyio.to_thread.run_sync` offloading internally rather than at
+this layer — it interleaves several sync/blocking steps (stat, read_bytes,
+extraction) with orchestration logic that doesn't belong in tools.py, which
+stays a thin wiring layer with no business logic of its own everywhere else.
 
 Registration is a function (not module-level `@mcp.tool()` decorators) so the
 base URL is captured once via closure rather than threaded through every call
@@ -18,6 +23,7 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 
 from .nextcloud import calendar as cal
+from .nextcloud import documents
 from .nextcloud import notes as notes_client
 from .nextcloud import search as search_client
 from .nextcloud import webdav
@@ -36,9 +42,32 @@ def register_tools(mcp: FastMCP, base_url: str) -> None:
         return await anyio.to_thread.run_sync(webdav.list_files, ctx(), path)
 
     @mcp.tool()
-    async def read_file(path: str) -> str:
-        """Read a Nextcloud file's content as text."""
-        return await anyio.to_thread.run_sync(webdav.read_file, ctx(), path)
+    async def read_file(path: str, page_range: str | None = None, max_chars: int = 50_000) -> dict:
+        """Read a Nextcloud file's content as text (PDFs, Office docs, and
+        plain text alike — never raw binary). `page_range` (e.g. "1-12" or
+        "7") limits extraction to those pages for multi-page documents;
+        omit it to read from the start, up to `max_chars`. The result's
+        `pages_info` reports per-page `text_density` and
+        `has_table_structure` — a low density or a needed table layout on a
+        page means: call `extract_tables` for that page, or `render_page`
+        as a last resort if the text layer itself looks broken."""
+        return await documents.read_document(ctx(), path, page_range, max_chars)
+
+    @mcp.tool()
+    async def find_in_document(path: str, query: str, context_chars: int = 500) -> list[dict]:
+        """Locate a phrase inside a Nextcloud document without reading the
+        whole thing into context. Returns each match's page number and
+        surrounding text, so you can then call read_file with a narrow
+        page_range."""
+        return await documents.find_in_document(ctx(), path, query, context_chars)
+
+    @mcp.tool()
+    async def extract_tables(path: str, pages: list[int] | None = None) -> list[dict]:
+        """Extract tables from a PDF as markdown, for pages where read_file
+        reported has_table_structure. Far cheaper than render_page for the
+        common case where OCR read the surrounding prose fine but scrambled
+        a table's reading order."""
+        return await documents.extract_document_tables(ctx(), path, pages)
 
     @mcp.tool()
     async def write_file(path: str, content: str) -> str:

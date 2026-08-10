@@ -81,16 +81,6 @@ def list_files(ctx: NextcloudUserContext, path: str = "/") -> list[dict]:
     return [_entry(e) for e in entries if isinstance(e, dict)]
 
 
-def read_file(ctx: NextcloudUserContext, path: str) -> str:
-    client = _client(ctx)
-    try:
-        with client.open(path, mode="rb") as f:
-            data = f.read()
-    except ResourceNotFound:
-        raise FileNotFoundError(path) from None
-    return data.decode("utf-8", errors="replace")
-
-
 def write_file(ctx: NextcloudUserContext, path: str, content: str) -> None:
     client = _client(ctx)
     client.upload_fileobj(io.BytesIO(content.encode("utf-8")), path, overwrite=True)

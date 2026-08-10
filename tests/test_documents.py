@@ -1,0 +1,153 @@
+import pytest
+
+from ncmcp.nextcloud import documents
+from ncmcp.nextcloud.context import NextcloudUserContext
+
+CTX = NextcloudUserContext(
+    base_url="https://cloud.example.com", username="jan", access_token="tok123"
+)
+
+PDF_STAT = {"content_type": "application/pdf", "content_length": 1000, "etag": '"e1"', "fileid": 1}
+TEXT_STAT = {"content_type": "text/plain", "content_length": 20, "etag": '"e2"', "fileid": 2}
+
+
+def _patch(monkeypatch, stat_result, file_bytes):
+    monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: stat_result)
+    monkeypatch.setattr(documents.webdav, "read_bytes", lambda ctx, path: file_bytes)
+
+
+# -- read_document -------------------------------------------------------------- #
+
+
+async def test_read_document_plain_text_matches_old_read_file_behavior(monkeypatch):
+    _patch(monkeypatch, TEXT_STAT, "hello world".encode())
+    result = await documents.read_document(CTX, "notes.txt")
+    assert result["text"] == "hello world"
+    assert result["error"] is None
+    assert result["returned"] is None
+    assert result["truncated"] is False
+
+
+async def test_read_document_pdf_paginates_with_page_markers(monkeypatch):
+    # Patches extract.extract_text directly rather than feeding a real PDF
+    # through pypdf: documents.py's contract with extract.py is the
+    # ExtractResult shape, which test_extract.py already covers against
+    # real PDF fixtures.
+    from ncmcp import extract
+
+    fake_result = extract.ExtractResult(
+        mime="application/pdf",
+        text="[page 1]\nfirst\n\n[page 2]\nsecond\n\n[page 3]\nthird",
+        pages=3,
+        page_texts=["first", "second", "third"],
+        pages_info=[
+            extract.PageInfo(page=i, chars=5, text_density="low", has_table_structure=False)
+            for i in (1, 2, 3)
+        ],
+    )
+    _patch(monkeypatch, PDF_STAT, b"%PDF-fake")
+    monkeypatch.setattr(documents.extract, "extract_text", lambda *a, **k: fake_result)
+
+    result = await documents.read_document(CTX, "doc.pdf", page_range="2-3")
+    assert result["returned"] == "2-3"
+    assert "[page 2]\nsecond" in result["text"]
+    assert "[page 3]\nthird" in result["text"]
+    assert "first" not in result["text"]
+    assert result["pages"] == 3
+
+
+async def test_read_document_truncates_and_sets_flag(monkeypatch):
+    _patch(monkeypatch, TEXT_STAT, ("x" * 100).encode())
+    result = await documents.read_document(CTX, "big.txt", max_chars=10)
+    assert result["truncated"] is True
+    assert len(result["text"]) == 10
+
+
+async def test_read_document_no_text_layer_returns_structured_error(monkeypatch):
+    from ncmcp import extract
+
+    fake_result = extract.ExtractResult(
+        mime="application/pdf", error="no text layer found (3 pages)", pages=3,
+    )
+    _patch(monkeypatch, PDF_STAT, b"%PDF-fake")
+    monkeypatch.setattr(documents.extract, "extract_text", lambda *a, **k: fake_result)
+
+    result = await documents.read_document(CTX, "scanned.pdf")
+    assert result["text"] is None
+    assert result["error"] == "no text layer found (3 pages)"
+
+
+async def test_read_document_oversized_file_raises_before_download(monkeypatch):
+    oversized_stat = {**PDF_STAT, "content_length": documents.MAX_FILE_SIZE_BYTES + 1}
+    called = False
+
+    def fail_read_bytes(ctx, path):
+        nonlocal called
+        called = True
+        return b""
+
+    monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: oversized_stat)
+    monkeypatch.setattr(documents.webdav, "read_bytes", fail_read_bytes)
+
+    with pytest.raises(documents.FileTooLarge):
+        await documents.read_document(CTX, "huge.pdf")
+    assert called is False  # size guardrail short-circuits before any download
+
+
+# -- find_in_document ------------------------------------------------------------ #
+
+
+async def test_find_in_document_returns_page_and_context(monkeypatch):
+    from ncmcp import extract
+
+    fake_result = extract.ExtractResult(
+        mime="application/pdf",
+        text="ignored",
+        pages=2,
+        page_texts=["the quick brown fox", "a second page with fox again"],
+        pages_info=[],
+    )
+    _patch(monkeypatch, PDF_STAT, b"%PDF-fake")
+    monkeypatch.setattr(documents.extract, "extract_text", lambda *a, **k: fake_result)
+
+    hits = await documents.find_in_document(CTX, "doc.pdf", "fox", context_chars=5)
+    assert len(hits) == 2
+    assert hits[0]["page"] == 1
+    assert "fox" in hits[0]["context"]
+    assert hits[1]["page"] == 2
+
+
+async def test_find_in_document_case_insensitive_and_no_match(monkeypatch):
+    from ncmcp import extract
+
+    fake_result = extract.ExtractResult(
+        mime="text/plain", text="Hello World", pages=1, page_texts=["Hello World"], pages_info=[],
+    )
+    _patch(monkeypatch, TEXT_STAT, b"Hello World")
+    monkeypatch.setattr(documents.extract, "extract_text", lambda *a, **k: fake_result)
+
+    hits = await documents.find_in_document(CTX, "doc.txt", "hello")
+    assert len(hits) == 1
+
+    hits_none = await documents.find_in_document(CTX, "doc.txt", "goodbye")
+    assert hits_none == []
+
+
+# -- extract_document_tables ------------------------------------------------------ #
+
+
+async def test_extract_document_tables_delegates_to_extract(monkeypatch):
+    _patch(monkeypatch, PDF_STAT, b"%PDF-fake")
+    monkeypatch.setattr(
+        documents.extract, "extract_tables",
+        lambda data, mime, pages: [{"page": 1, "markdown": "| a |"}],
+    )
+    result = await documents.extract_document_tables(CTX, "doc.pdf")
+    assert result == [{"page": 1, "markdown": "| a |"}]
+
+
+async def test_extract_document_tables_oversized_file_raises(monkeypatch):
+    oversized_stat = {**PDF_STAT, "content_length": documents.MAX_FILE_SIZE_BYTES + 1}
+    monkeypatch.setattr(documents.webdav, "stat", lambda ctx, path: oversized_stat)
+    with pytest.raises(documents.FileTooLarge):
+        await documents.extract_document_tables(CTX, "huge.pdf")
