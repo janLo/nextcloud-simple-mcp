@@ -61,6 +61,14 @@ class Config:
     extract_cache_ttl_days: int = 30
     extract_cache_size_cap_mb: int = 200
 
+    # Public link sharing (create_share_link). Off by default — creating an
+    # unauthenticated URL anyone with it can open is the most outward-facing
+    # thing this server can do, so it's opt-in rather than on-by-default like
+    # the read-only document tools above. list_shares/delete_share are never
+    # gated by this: revocation must stay available even with creation off.
+    enable_public_shares: bool = False
+    share_default_expire_days: int = 7
+
     @property
     def nextcloud_redirect_uri(self) -> str:
         return self.public_base_url.rstrip("/") + NEXTCLOUD_CALLBACK_PATH
@@ -126,5 +134,10 @@ class Config:
             extract_cache_ttl_days=int(os.environ.get("NCMCP_EXTRACT_CACHE_TTL_DAYS", "30")),
             extract_cache_size_cap_mb=int(
                 os.environ.get("NCMCP_EXTRACT_CACHE_SIZE_CAP_MB", "200")
+            ),
+            enable_public_shares=os.environ.get("NCMCP_ENABLE_PUBLIC_SHARES", "false").lower()
+            in ("1", "true", "yes"),
+            share_default_expire_days=int(
+                os.environ.get("NCMCP_SHARE_DEFAULT_EXPIRE_DAYS", "7")
             ),
         )

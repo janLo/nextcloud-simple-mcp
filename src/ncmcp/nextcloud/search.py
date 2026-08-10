@@ -27,6 +27,7 @@ import httpx
 
 from . import webdav
 from .context import NextcloudUserContext
+from .links import file_link
 
 OCS_HEADERS = {"OCS-APIRequest": "true", "Accept": "application/json"}
 PREFERRED_PROVIDER_IDS = ("fulltextsearch", "files")
@@ -98,5 +99,6 @@ async def search_content(ctx: NextcloudUserContext, query: str, limit: int = 20)
             "fileid": fileid,
             "mime": info["mime"] if info else None,
             "mtime": info["modified"] if info else None,
+            "link": file_link(ctx, fileid),
         })
     return results

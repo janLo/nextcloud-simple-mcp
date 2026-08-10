@@ -29,6 +29,7 @@ import anyio
 from .. import extract
 from . import webdav
 from .context import NextcloudUserContext
+from .links import file_link
 
 if TYPE_CHECKING:
     from ..session.store import Store
@@ -148,6 +149,7 @@ async def read_document(
             "pages_info": [asdict(p) for p in result.pages_info],
             "text": None,
             "error": result.error,
+            "link": file_link(ctx, info["fileid"]),
         }
 
     total_pages = result.pages or 1
@@ -176,6 +178,7 @@ async def read_document(
         "pages_info": [asdict(p) for p in result.pages_info],
         "text": text,
         "error": None,
+        "link": file_link(ctx, info["fileid"]),
     }
 
 

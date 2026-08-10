@@ -57,8 +57,11 @@ mcp = FastMCP(
     name="ncmcp",
     instructions=(
         "Self-hosted Nextcloud MCP server. Exposes Files (WebDAV), Calendar (CalDAV), "
-        "Notes, and server-side search, acting as the authenticated user's own "
-        "Nextcloud identity."
+        "Notes, server-side search, and sharing/links, acting as the authenticated "
+        "user's own Nextcloud identity. get_file_link always works (login-gated, not "
+        "public); create_share_link (public, unauthenticated links) may be disabled "
+        "by this deployment's configuration — if it's not in your tool list, offer "
+        "get_file_link instead of claiming public sharing isn't possible."
     ),
     host=cfg.host,
     port=cfg.port,

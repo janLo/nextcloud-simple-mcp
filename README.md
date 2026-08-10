@@ -3,8 +3,8 @@
 [![CI](https://github.com/janLo/nextcloud-simple-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/janLo/nextcloud-simple-mcp/actions/workflows/ci.yml)
 
 A self-hosted remote [MCP](https://modelcontextprotocol.io) server that exposes your
-Nextcloud (Files, Calendar, Notes, and server-side search) as tools for a Claude.ai
-custom connector. It runs beside your Nextcloud, behind your reverse proxy, and
+Nextcloud (Files, Calendar, Notes, server-side search, and sharing/links) as tools for a
+Claude.ai custom connector. It runs beside your Nextcloud, behind your reverse proxy, and
 authenticates users against your own Nextcloud via an OAuth façade — no app passwords in
 config, revocation via Nextcloud's Security settings.
 
@@ -22,9 +22,14 @@ not against the server itself being compromised while running. Treat this server
 you'd treat any process with full access to your Nextcloud account, because that's what it
 has.
 
+One tool goes a step further than "access to your account": `create_share_link` can mint a
+public URL that works for anyone, without a Nextcloud login. It's off unless you explicitly
+enable it — see [Sharing and links](#sharing-and-links).
+
 ## What it exposes
 
-22 tools, executing as your authenticated Nextcloud identity:
+25 tools (26 with public sharing enabled — see below), executing as your authenticated
+Nextcloud identity:
 
 | Area | Tools |
 |---|---|
@@ -33,6 +38,7 @@ has.
 | Calendar (CalDAV) | `list_calendars`, `list_events`, `get_event`, `create_event`, `update_event`, `delete_event` |
 | Notes | `list_notes`, `get_note`, `create_note`, `update_note`, `delete_note` |
 | Search | `search_content` — server-side, backed by your instance's fulltextsearch/Elasticsearch install; results carry a `path`/`fileid` so they chain directly into `read_file` |
+| Sharing & links | `get_file_link`, `list_shares`, `delete_share`, and (opt-in) `create_share_link` — see [Sharing and links](#sharing-and-links) below |
 
 ### Reading documents
 
@@ -53,6 +59,27 @@ and plain text — never raw binary or mojibake. For multi-page documents, `page
 Extracted text is cached (keyed by file id + etag, invalidated when the file changes) so
 re-reading an unchanged document doesn't re-run extraction. See
 [Environment variables](#environment-variables) for the size/timeout/cache guardrails.
+
+### Sharing and links
+
+There are two different things "share this" can mean, and this server keeps them separate:
+
+- **`get_file_link`** returns Nextcloud's own web link
+  (`{base_url}/index.php/f/{fileid}`) — it opens in the Files UI (or app) for a user who is
+  already logged in and already has access. It grants nobody anything they didn't already
+  have, so it's always available. `search_content` and `read_file` results also carry this
+  same link directly, under `link`.
+- **`create_share_link`** creates an actual Nextcloud public share: a URL that works for
+  *anyone who has it*, with no Nextcloud login at all. This is the most outward-facing thing
+  the server can do, so it's **off by default** — set `NCMCP_ENABLE_PUBLIC_SHARES=true` to
+  enable it; until then, this tool simply isn't in the list Claude sees. When enabled, links
+  it creates are read-only (no upload) and expire after
+  `NCMCP_SHARE_DEFAULT_EXPIRE_DAYS` days (default 7) unless a call explicitly asks for
+  `expire_days=0` (never expires) or a different number of days. A password can be set per
+  link.
+- **`list_shares`** / **`delete_share`** enumerate and revoke public links and are always
+  available, independent of `NCMCP_ENABLE_PUBLIC_SHARES` — so you can always find and kill a
+  link, including ones created from Nextcloud's own web UI, even with creation turned off.
 
 Contacts (CardDAV) and Mail are deliberately out of scope for now — see the project plan if
 you're picking this back up to add them.
@@ -165,6 +192,8 @@ nothing to pre-register on the Claude side beyond the connector URL above.
 | `NCMCP_MAX_RENDER_PAGES` | no | Most pages `render_page` will rasterize in one call; default 5 |
 | `NCMCP_EXTRACT_CACHE_TTL_DAYS` | no | How long cached extracted text is kept; default 30 |
 | `NCMCP_EXTRACT_CACHE_SIZE_CAP_MB` | no | Extraction cache size before least-recently-used entries are evicted; default 200 |
+| `NCMCP_ENABLE_PUBLIC_SHARES` | no | Enables `create_share_link` (unauthenticated public URLs); `false` by default — see [Sharing and links](#sharing-and-links) |
+| `NCMCP_SHARE_DEFAULT_EXPIRE_DAYS` | no | Default expiry for links `create_share_link` makes when a call doesn't specify one; default 7. `0` in a call means never expires |
 
 ## Security
 
@@ -188,6 +217,11 @@ nothing to pre-register on the Claude side beyond the connector URL above.
   `NCMCP_DEV_REDIRECT_URIS` for local testing.
 - **Refresh token rotation**: every refresh call issues a new refresh token and invalidates
   the old one (and its paired access token) in the same operation.
+- **Public link sharing is the one feature that grants access to someone who is *not* the
+  authenticated user**, so `create_share_link` is off by default
+  (`NCMCP_ENABLE_PUBLIC_SHARES`), and when enabled defaults to read-only and to expiring
+  after `NCMCP_SHARE_DEFAULT_EXPIRE_DAYS`. `list_shares`/`delete_share` are never gated, so
+  revocation is always available even with creation turned off.
 
 ## Troubleshooting
 
@@ -239,6 +273,17 @@ issue).
 
 **Reading the logs**: `docker compose logs -f ncmcp`. They're safe to share — see
 [Security](#security) above — no tokens or authorization codes ever appear in them.
+
+**`create_share_link` isn't in Claude's tool list** — either `NCMCP_ENABLE_PUBLIC_SHARES`
+isn't set to `true` on this deployment, or it was just changed: restart the container, then
+**reconnect the connector in Claude.ai** — the tool list is fetched once at connect time and
+won't refresh on its own after a server-side change.
+
+**Sharing fails with a 403/404 even though creating the same link works fine in the
+Nextcloud web UI** — an admin policy is rejecting the request: link sharing enforced-off,
+required password, or a maximum expiry shorter than what was requested (Nextcloud →
+Settings → Sharing). The error this server returns includes Nextcloud's own message, which
+names which one.
 
 ## Backup & restore
 

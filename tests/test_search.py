@@ -59,6 +59,7 @@ async def test_search_content_discovers_provider_and_returns_entries(monkeypatch
         "fileid": 1,
         "mime": "application/pdf",
         "mtime": "2026-08-01T00:00:00",
+        "link": "https://cloud.example.com/index.php/f/1",
     }]
     assert calls == ["/ocs/v2.php/search/providers", "/ocs/v2.php/search/providers/fulltextsearch/search"]
 
@@ -102,6 +103,7 @@ async def test_search_content_non_file_provider_hit_has_no_path_or_fileid(monkey
     assert result[0]["fileid"] is None
     assert result[0]["mime"] is None
     assert result[0]["mtime"] is None
+    assert result[0]["link"] is None
     assert called is False  # no fileids to resolve, so resolve_fileids is never called
 
 

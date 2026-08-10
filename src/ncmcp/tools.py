@@ -34,9 +34,11 @@ from .nextcloud import calendar as cal
 from .nextcloud import documents
 from .nextcloud import notes as notes_client
 from .nextcloud import search as search_client
+from .nextcloud import shares as shares_client
 from .nextcloud import webdav
 from .nextcloud.context import current_user
 from .nextcloud.documents import DEFAULT_GUARDRAILS, Guardrails
+from .nextcloud.links import file_link
 
 if TYPE_CHECKING:
     from .config import Config
@@ -238,3 +240,54 @@ def register_tools(
         """Search Nextcloud content server-side (files, and other indexed apps),
         backed by this instance's fulltextsearch + Elasticsearch install."""
         return await search_client.search_content(ctx(), query, limit)
+
+    # -- Sharing & links ---------------------------------------------------- #
+
+    @mcp.tool()
+    async def get_file_link(path: str) -> str:
+        """Get the Nextcloud web link for a file. Opens in Nextcloud (Files
+        UI or app) for a user who is already logged in and has access to
+        it — this is NOT a public link and grants nobody new access. Use
+        this whenever the user just wants to open or jump to a file they
+        can already see; use create_share_link only when they explicitly
+        want to give access to someone without a Nextcloud login."""
+        info = await anyio.to_thread.run_sync(webdav.stat, ctx(), path)
+        return file_link(ctx(), info["fileid"])
+
+    @mcp.tool()
+    async def list_shares(path: str | None = None) -> list[dict]:
+        """List public link shares — for one file/folder (path given) or all
+        of the user's link shares (path omitted). Each entry includes the
+        share id (for delete_share), the public url, expiration, and
+        whether it's password protected."""
+        return await shares_client.list_shares(ctx(), path)
+
+    @mcp.tool()
+    async def delete_share(share_id: str) -> str:
+        """Revoke a public link share by id (from create_share_link or
+        list_shares). The URL stops working immediately."""
+        await shares_client.delete_share(ctx(), share_id)
+        return f"deleted share {share_id}"
+
+    if cfg is not None and cfg.enable_public_shares:
+
+        @mcp.tool()
+        async def create_share_link(
+            path: str,
+            password: str | None = None,
+            expire_days: int | None = None,
+            label: str | None = None,
+        ) -> dict:
+            """Create a public link to a file/folder that ANYONE with the
+            URL can open WITHOUT logging into Nextcloud — use only when the
+            user explicitly wants to share with someone outside Nextcloud.
+            For opening a file the user themselves already has access to,
+            use get_file_link instead, not this.
+
+            The link is read-only (view/download, no upload) and expires
+            after expire_days (default: this server's configured default)
+            unless expire_days=0 is passed explicitly for a link that never
+            expires. Optionally protect it with a password. Revoke it later
+            with delete_share."""
+            days = cfg.share_default_expire_days if expire_days is None else expire_days
+            return await shares_client.create_link_share(ctx(), path, password, days, label)

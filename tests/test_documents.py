@@ -34,6 +34,7 @@ async def test_read_document_plain_text_matches_old_read_file_behavior(monkeypat
     assert result["error"] is None
     assert result["returned"] is None
     assert result["truncated"] is False
+    assert result["link"] == "https://cloud.example.com/index.php/f/2"
 
 
 async def test_read_document_pdf_paginates_with_page_markers(monkeypatch):
@@ -83,6 +84,7 @@ async def test_read_document_no_text_layer_returns_structured_error(monkeypatch)
     result = await documents.read_document(CTX, "scanned.pdf")
     assert result["text"] is None
     assert result["error"] == "no text layer found (3 pages)"
+    assert result["link"] == "https://cloud.example.com/index.php/f/1"
 
 
 async def test_read_document_oversized_file_raises_before_download(monkeypatch):
