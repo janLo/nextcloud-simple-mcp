@@ -66,6 +66,59 @@ def test_extract_tables_unsupported_mime():
     assert "error" in result[0]
 
 
+# -- Office formats ------------------------------------------------------------ #
+
+
+def test_docx_extracts_paragraph_text():
+    result = extract.extract_text(_read("sample.docx"), extract.DOCX_MIME)
+    assert result.error is None
+    assert "real extractable text" in result.text
+
+
+def test_xlsx_extracts_sheet_rows():
+    result = extract.extract_text(_read("sample.xlsx"), extract.XLSX_MIME)
+    assert result.error is None
+    assert "Widget" in result.text
+    assert "Inventory" in result.text
+
+
+def test_pptx_extracts_slide_text():
+    result = extract.extract_text(_read("sample.pptx"), extract.PPTX_MIME)
+    assert result.error is None
+    assert "Test Presentation" in result.text
+
+
+def test_odt_extracts_paragraph_text():
+    result = extract.extract_text(_read("sample.odt"), extract.ODT_MIME)
+    assert result.error is None
+    assert "OpenDocument Text fixture" in result.text
+
+
+def test_docx_extension_fallback_dispatch():
+    result = extract.extract_text(
+        _read("sample.docx"), "application/octet-stream", filename="report.docx"
+    )
+    assert result.mime == extract.DOCX_MIME
+    assert result.error is None
+
+
+def test_office_format_empty_content_returns_structured_error():
+    import docx
+
+    empty = io_bytes_of(docx.Document())
+    result = extract.extract_text(empty, extract.DOCX_MIME)
+    assert result.text is None
+    assert result.error == "no text content found"
+
+
+def io_bytes_of(document) -> bytes:
+    import io
+
+    buf = io.BytesIO()
+    document.save(buf)
+    return buf.getvalue()
+
+
 # -- Bug 1 regression: never return mojibake --------------------------------- #
 
 
@@ -96,3 +149,14 @@ def test_unknown_binary_never_yields_replacement_characters():
     result = extract.extract_text(b"\x00\x01\xff\xfe binary junk", "application/octet-stream")
     _assert_no_replacement_char(result.text)
     _assert_no_replacement_char(result.error)
+
+
+def test_office_formats_never_yield_replacement_characters():
+    for name, mime in [
+        ("sample.docx", extract.DOCX_MIME),
+        ("sample.xlsx", extract.XLSX_MIME),
+        ("sample.pptx", extract.PPTX_MIME),
+        ("sample.odt", extract.ODT_MIME),
+    ]:
+        result = extract.extract_text(_read(name), mime)
+        _assert_no_replacement_char(result.text)

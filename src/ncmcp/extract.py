@@ -178,6 +178,90 @@ def _extract_pdf(data: bytes) -> ExtractResult:
     )
 
 
+def _paginate(mime: str, page_texts: list[str], empty_error: str) -> ExtractResult:
+    # Shared by every multi-"page" Office format (xlsx sheets, pptx slides)
+    # and reused with a single-element list for docx/odt, which have no
+    # native page concept — mirrors _extract_pdf's marker/pages_info shape
+    # so documents.py doesn't need format-specific handling downstream.
+    if not any(t.strip() for t in page_texts):
+        return ExtractResult(mime=mime, error=empty_error, pages=len(page_texts))
+
+    pages_info = [
+        PageInfo(
+            page=i, chars=len(t), text_density=_density(len(t)),
+            has_table_structure=_has_table_structure(t),
+        )
+        for i, t in enumerate(page_texts, start=1)
+    ]
+    if len(page_texts) > 1:
+        text = "\n\n".join(f"[page {i}]\n{t}" for i, t in enumerate(page_texts, start=1))
+    else:
+        text = page_texts[0]
+    return ExtractResult(
+        mime=mime, text=text, pages=len(page_texts),
+        page_texts=page_texts, pages_info=pages_info,
+    )
+
+
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+ODT_MIME = "application/vnd.oasis.opendocument.text"
+
+
+def _extract_docx(data: bytes) -> ExtractResult:
+    import docx
+
+    document = docx.Document(io.BytesIO(data))
+    text = "\n".join(p.text for p in document.paragraphs)
+    return _paginate(DOCX_MIME, [text], "no text content found")
+
+
+def _extract_xlsx(data: bytes) -> ExtractResult:
+    import openpyxl
+
+    workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    sheet_texts = []
+    for sheet in workbook.worksheets:
+        rows = [
+            "\t".join("" if cell is None else str(cell) for cell in row)
+            for row in sheet.iter_rows(values_only=True)
+        ]
+        sheet_texts.append(f"# {sheet.title}\n" + "\n".join(rows))
+    return _paginate(XLSX_MIME, sheet_texts or [""], "no sheet content found")
+
+
+def _extract_pptx(data: bytes) -> ExtractResult:
+    import pptx
+
+    presentation = pptx.Presentation(io.BytesIO(data))
+    slide_texts = []
+    for slide in presentation.slides:
+        texts = [
+            shape.text_frame.text for shape in slide.shapes if shape.has_text_frame
+        ]
+        slide_texts.append("\n".join(t for t in texts if t))
+    return _paginate(PPTX_MIME, slide_texts or [""], "no slide text found")
+
+
+def _extract_odt(data: bytes) -> ExtractResult:
+    from odf import teletype
+    from odf.opendocument import load
+    from odf.text import P
+
+    document = load(io.BytesIO(data))
+    text = "\n".join(teletype.extractText(p) for p in document.getElementsByType(P))
+    return _paginate(ODT_MIME, [text], "no text content found")
+
+
+_OFFICE_EXTRACTORS = {
+    DOCX_MIME: _extract_docx,
+    XLSX_MIME: _extract_xlsx,
+    PPTX_MIME: _extract_pptx,
+    ODT_MIME: _extract_odt,
+}
+
+
 def extract_text(data: bytes, mime: str, filename: str = "") -> ExtractResult:
     """Extract text from raw file bytes, dispatched on MIME type (falling back
     to the filename extension when the server reports `application/octet-stream`).
@@ -186,6 +270,9 @@ def extract_text(data: bytes, mime: str, filename: str = "") -> ExtractResult:
 
     if resolved_mime == "application/pdf":
         return _extract_pdf(data)
+
+    if resolved_mime in _OFFICE_EXTRACTORS:
+        return _OFFICE_EXTRACTORS[resolved_mime](data)
 
     if _is_text_mime(resolved_mime):
         return _extract_text_bytes(data, resolved_mime)
