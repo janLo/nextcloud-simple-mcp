@@ -66,6 +66,10 @@ mcp = FastMCP(
     host=cfg.host,
     port=cfg.port,
     streamable_http_path="/mcp",
+    # Must stay stateless: a stateful session runs every tool call in the
+    # context of its `initialize` request, so get_access_token() would keep
+    # returning that first token — dead once the Nextcloud token is refreshed.
+    stateless_http=True,
     auth_server_provider=auth_provider,
     auth=AuthSettings(
         issuer_url=cfg.public_base_url,
